@@ -1,0 +1,38 @@
+// components/AppLock.nami — the biometric unlock screen (rewrite of AppLockPage).
+//
+// When biometric unlock is on and the ATL result is stale this screen replaces the list.
+// A tap asks for a new ATL result and hands it back through on_unlocked.
+
+use core::*;
+use std::*;
+use arkui::*;
+use auth::{AtlAuthResult, auth_empty_result, auth_acquire};
+use theme::*;
+
+#[component]
+pub struct AppLock {
+    prop auth_level: Str = "ATL1",
+    prop priority: Str = "face",
+    prop on_unlocked: fn(AtlAuthResult) = |result: AtlAuthResult| { },
+
+    fn view(self) -> View {
+        Pressable(on_tap: || { self.try_unlock(); }, on_long_press: || { }, enabled: || true, padding: 0) {
+            Column(gap: 12, padding: 24, width: pct(80), align_items: Align::Center) {
+                Text(font_size: 64, font_color: tone_secondary()) { "⚿" };
+                Text(font_size: 18, font_weight: FontWeight::Medium, font_color: tone_secondary()) {
+                    i18n!("app.string.lock_page_title")
+                };
+                Text(font_size: 16, font_color: tone_secondary(), text_align: TextAlign::Center) {
+                    i18n!("app.string.lock_page_hint")
+                };
+            };
+        };
+    }
+
+    async fn try_unlock(self) {
+        match await auth_acquire(&self.auth_level, &self.priority) {
+            Ok(result) => { (self.on_unlocked)(result); },
+            Err(_) => { },
+        }
+    }
+}

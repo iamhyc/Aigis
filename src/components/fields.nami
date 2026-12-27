@@ -1,0 +1,102 @@
+// components/fields.nami — the labeled form fields the editor page uses: a text input, a
+// select and the share-URI holder with its QR affordance (rewrite of components/labeled.ets).
+
+use core::*;
+use std::*;
+use arkui::*;
+use theme::*;
+
+#[component]
+pub struct LabeledTextInput {
+    prop label: Resource = __nami_text_resource(""),
+    prop text: Str = "",
+    prop input_type: InputType = InputType::Normal,
+    prop input_enabled: Bool = true,
+    prop required: Bool = true,
+    prop error_message: Str = "",
+    prop on_change: fn(Str) = |text: Str| { },
+
+    fn view(self) -> View {
+        Column(gap: 4, padding: 0, width: pct(100)) {
+            Text(font_size: 14, font_color: tone_secondary(), margin_left: 16) { self.label };
+            TextInput(value: || self.text, placeholder: self.label,
+                on_change: |text: Str| { (self.on_change)(text); }, width: pct(100),
+                input_type: self.input_type, enabled: self.input_enabled,
+                error_message: self.error_message) { };
+        };
+    }
+}
+
+#[component]
+pub struct LabeledSelect {
+    prop label: Resource = __nami_text_resource(""),
+    prop entries: List<Resource> = [],
+    prop selected: Int = 0,
+    prop on_change: fn(Int) = |index: Int| { },
+    prop on_focused: fn() = || { },
+
+    fn view(self) -> View {
+        Column(gap: 4, padding: 0, width: pct(100)) {
+            Text(font_size: 14, font_color: tone_secondary(), margin_left: 16) { self.label };
+            Select(options: self.entries, selected: self.selected, width: pct(100),
+                on_select: |index: Int| { (self.on_change)(index); },
+                on_open: || { (self.on_focused)(); }) { };
+        };
+    }
+}
+
+#[component]
+pub struct LabeledUriHolder {
+    prop label: Resource = __nami_text_resource(""),
+    prop uri: Str = "",
+    prop on_qr: fn(Str) = |uri: Str| { },
+
+    fn view(self) -> View {
+        Column(gap: 4, padding: 0, width: pct(100)) {
+            Text(font_size: 14, font_color: tone_secondary(), margin_left: 16) { self.label };
+            Row(gap: 6, padding: 8, width: pct(100), height: vp(42), background: tone_surface(), border_radius: 21) {
+                Scroll() {
+                    Text(font_size: 14, font_color: tone_tertiary(), max_lines: 1, word_break: WordBreak::BreakAll) {
+                        self.uri
+                    };
+                };
+                Button(on_click: || { (self.on_qr)(self.uri); }, padding: 8, background: tone_transparent()) {
+                    Text(font_size: 18) { "▦" };
+                };
+            };
+        };
+    }
+}
+
+#[component]
+pub struct IssuerAvatar {
+    prop issuer: Str = "",
+    prop size: Int = 64,
+    prop font_size: Int = 36,
+    prop icon: Str = "",
+    prop icon_mime: Str = "",
+
+    fn view(self) -> View {
+        if self.icon != "" {
+            Image(ImageSource::Uri(self.icon), width: self.size, height: self.size,
+                border_radius: int_div(self.size, 2), alt: self.issuer) { };
+        } else {
+            Stack(padding: 0, width: self.size, height: self.size,
+                background: color_rgba(theme_issuer_color(&self.issuer)),
+                border_radius: int_div(self.size, 2)) {
+                Text(font_size: self.font_size, font_color: tone_on_accent(), text_align: TextAlign::Center,
+                    font_weight: FontWeight::Bold) {
+                    self.initial()
+                };
+            };
+        };
+    }
+
+    fn initial(self) -> Str {
+        if self.issuer == "" {
+            return "?";
+        }
+        let first = str_char_at(&self.issuer, 0);
+        return str_to_upper_ascii(&first);
+    }
+}

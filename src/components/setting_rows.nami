@@ -1,0 +1,206 @@
+// components/setting_rows.nami — the settings list rows (rewrite of components/settings.ets:
+// SettingListItem, SettingListItemToggle, SettingListItemSelect, SettingListCollapsableItem,
+// SettingListIconItem, SettingListItemInfo, NoInternetHyperLink, ListItemGroupHeader).
+
+use core::*;
+use util::util_pick_str;
+use std::*;
+use arkui::*;
+use theme::*;
+
+#[component]
+pub struct SettingGroupHeader {
+    prop name: Resource = __nami_text_resource(""),
+    fn view(self) -> View {
+        Text(font_size: 14, font_color: tone_secondary(), padding: 8, text_align: TextAlign::Start) { self.name };
+    }
+}
+
+// One setting that opens something: icon pack row, password setup, import/export, about.
+#[component]
+pub struct SettingLink {
+    prop title: Resource = __nami_text_resource(""),
+    prop description: Resource = __nami_text_resource(""),
+    prop preview: Resource = __nami_text_resource(""),
+    prop has_description: Bool = false,
+    prop has_preview: Bool = false,
+    prop disabled: Bool = false,
+    prop on_click: fn() = || { },
+
+    fn view(self) -> View {
+        Pressable(on_tap: || { if !self.disabled { (self.on_click)(); } }, on_long_press: || { },
+            enabled: || !self.disabled, padding: 0) {
+            Row(gap: 8, padding: 12, width: pct(100)) {
+                Column(gap: 3, padding: 0, width: pct(70), align_items: Align::Start) {
+                    Text(font_size: 16, font_weight: FontWeight::Medium,
+                        font_color: if self.disabled { tone_tertiary() } else { tone_primary() }) { self.title };
+                    if self.has_description {
+                        Text(font_size: 12, font_color: tone_secondary()) { self.description };
+                    };
+                };
+                if self.has_preview {
+                    Text(font_size: 14, font_color: if self.disabled { tone_warn() } else { tone_secondary() },
+                        text_align: TextAlign::End, max_lines: 2) { self.preview };
+                };
+                Text(font_size: 22, font_color: tone_tertiary()) { "›" };
+            };
+        };
+    }
+}
+
+#[component]
+pub struct SettingToggle {
+    prop title: Resource = __nami_text_resource(""),
+    prop description: Resource = __nami_text_resource(""),
+    prop has_description: Bool = false,
+    prop disabled: Bool = false,
+    prop checked: Bool = false,
+    prop on_change: fn(Bool) = |on: Bool| { },
+
+    fn view(self) -> View {
+        Row(gap: 8, padding: 12, width: pct(100)) {
+            Column(gap: 3, padding: 0, width: pct(72), align_items: Align::Start) {
+                Text(font_size: 16, font_weight: FontWeight::Medium,
+                    font_color: if self.disabled { tone_tertiary() } else { tone_primary() }) { self.title };
+                if self.has_description {
+                    Text(font_size: 12, font_color: tone_secondary()) { self.description };
+                };
+            };
+            Toggle(checked: self.checked, enabled: !self.disabled,
+                on_change: |on: Bool| { (self.on_change)(on); }) { };
+        };
+    }
+}
+
+#[component]
+pub struct SettingSelect {
+    prop title: Resource = __nami_text_resource(""),
+    prop description: Resource = __nami_text_resource(""),
+    prop has_description: Bool = false,
+    prop disabled: Bool = false,
+    prop entries: List<Resource> = [],
+    prop values: List<Str> = [],
+    prop selected: Str = "",
+    prop on_select: fn(Str) = |value: Str| { },
+
+    fn view(self) -> View {
+        Row(gap: 8, padding: 12, width: pct(100)) {
+            Column(gap: 3, padding: 0, width: pct(52), align_items: Align::Start) {
+                Text(font_size: 16, font_weight: FontWeight::Medium,
+                    font_color: if self.disabled { tone_tertiary() } else { tone_primary() }) { self.title };
+                if self.has_description {
+                    Text(font_size: 12, font_color: tone_secondary()) { self.description };
+                };
+            };
+            Select(options: self.entries, selected: self.index_of(), enabled: !self.disabled,
+                width: pct(48), on_select: |index: Int| { (self.on_select)(self.values[index]); }) { };
+        };
+    }
+
+    fn index_of(self) -> Int {
+        let mut i = 0;
+        while i < self.values.length() {
+            if self.values[i] == self.selected {
+                return i;
+            }
+            i += 1;
+        }
+        return 0;
+    }
+}
+
+// The collapsible icon-pack section header.
+#[component]
+pub struct SettingCollapsable {
+    prop title: Resource = __nami_text_resource(""),
+    prop description: Resource = __nami_text_resource(""),
+    prop preview: Resource = __nami_text_resource(""),
+    prop has_description: Bool = false,
+    prop has_preview: Bool = false,
+    prop collapsed: Bool = true,
+    prop on_click: fn() = || { },
+
+    fn view(self) -> View {
+        Pressable(on_tap: || { (self.on_click)(); }, on_long_press: || { }, enabled: || true, padding: 0) {
+            Row(gap: 8, padding: 12, width: pct(100)) {
+                Column(gap: 3, padding: 0, width: pct(70), align_items: Align::Start) {
+                    Text(font_size: 16, font_weight: FontWeight::Medium) { self.title };
+                    if self.has_description {
+                        Text(font_size: 12, font_color: tone_secondary()) { self.description };
+                    };
+                };
+                if self.has_preview {
+                    Text(font_size: 14, font_color: tone_secondary(), text_align: TextAlign::End) { self.preview };
+                };
+                Text(font_size: 22, font_color: tone_tertiary()) {
+                    self.collapse_glyph()
+                };
+            };
+        };
+    }
+
+    fn collapse_glyph(self) -> Str {
+        return util_pick_str(self.collapsed, "›", "⌄");
+    }
+}
+
+// One icon pack row: radio to apply, trash to remove.
+#[component]
+pub struct SettingIconPack {
+    prop title: Resource = __nami_text_resource(""),
+    prop description: Resource = __nami_text_resource(""),
+    prop checked: Bool = false,
+    prop on_apply: fn() = || { },
+    prop on_remove: fn() = || { },
+
+    fn view(self) -> View {
+        Row(gap: 8, padding: 12, width: pct(100)) {
+            Radio(checked: self.checked, on_change: |on: Bool| { if on { (self.on_apply)(); } }) { };
+            Column(gap: 3, padding: 0, width: pct(60), align_items: Align::Start) {
+                Text(font_size: 14, font_weight: FontWeight::Medium) { self.title };
+                Text(font_size: 12, font_color: tone_secondary()) { self.description };
+            };
+            Button(on_click: || { (self.on_remove)(); }, padding: 8, background: tone_transparent()) {
+                Text(font_size: 16, font_color: tone_warn()) { "✕" };
+            };
+        };
+    }
+}
+
+// A read-only information row: the about section. Long press copies click_to_copy.
+#[component]
+pub struct SettingInfo {
+    prop title: Resource = __nami_text_resource(""),
+    prop description: Resource = __nami_text_resource(""),
+    prop click_to_copy: Str = "",
+    prop copy_prompt: Str = "",
+    prop on_copy: fn(Str) = |text: Str| { },
+
+    fn view(self) -> View {
+        Pressable(on_tap: || { (self.on_copy)(self.click_to_copy); },
+            on_long_press: || { (self.on_copy)(self.click_to_copy); }, enabled: || self.click_to_copy != "", padding: 0) {
+            Column(gap: 3, padding: 12, width: pct(100), align_items: Align::Start) {
+                Text(font_size: 16, font_weight: FontWeight::Medium) { self.title };
+                Text(font_size: 12, font_color: tone_secondary()) { self.description };
+            };
+        };
+    }
+}
+
+#[component]
+pub struct NoInternetHyperLink {
+    prop link: Str = "",
+    prop text: Str = "",
+    fn view(self) -> View {
+        Pressable(on_tap: || { clipboard_set_text(&self.link); Toast(i18n!("app.string.prompt_website_copied")); },
+            on_long_press: || { }, enabled: || true, padding: 0) {
+            Text(font_size: 14, font_color: tone_secondary(), decoration: TextDecoration::Underline) {
+                self.link_text()
+            };
+        };
+    }
+
+    fn link_text(self) -> Str {
+        return util_pick_str(self.text != "", self.text, self.link);
+    }
+}

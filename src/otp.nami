@@ -1,0 +1,1459 @@
+// nami/otp.nami — OTP (HOTP / TOTP / Steam) core for otpauth URIs.
+//
+// Application asset: this file belongs to the Aigis app source tree
+// (work/migrate-align/Aigis/nami/src/otp.nami), not to the NAMI toolchain —
+// nothing here belongs in nami/prelude or nami/std.
+//
+// The digest and MAC arithmetic is the HarmonyOS SDK's cryptoFramework. The
+// declarations this module uses are the sdk_gen output at
+// CryptoArchitectureKit/cryptoFramework.nami (generated from the SDK .d.ts with
+// emit.async=omit, so the sync surface is the one that is present):
+//
+//   SHA-1 / SHA-256 / SHA-512 / MD5 : createMd(alg) -> Md.updateSync -> digestSync
+//   HMAC over those algorithms      : createSymKeyGenerator("HMAC").convertKeySync
+//                                     -> createMac(alg) -> Mac.initSync / updateSync
+//                                     -> doFinalSync
+//
+// No hash compression function, padding, block schedule or HMAC fold is written
+// in NAMI here: the SDK computes them. This module only validates the algorithm
+// name, hands the SDK the bytes and reads the returned DataBlob.
+//
+// Everything else is NAMI over the core prelude:
+//   * RFC 4648 base32 secret encoding / decoding (the otpauth secret parameter);
+//   * RFC 4226 dynamic truncation + HOTP, RFC 6238 TOTP time steps, Steam codes;
+//   * otpauth:// URI parsing and rendering, including the otpauth-migration://
+//     protobuf payload (Google Authenticator export);
+//   * verification helpers (window + constant-time compare) for a submitted code.
+//
+// Only the four SDK names actually called are imported (single-name use, no
+// glob); the rest of the generated kit surface stays out of the module namespace.
+// now_unix is always a caller argument (the adapter passes Date.now() / 1000);
+// this module reads no clock, so every vector replays.
+//
+// Public API: otp_sha1 / otp_sha256 / otp_sha512 / otp_md5 (SDK digests),
+// otp_digest(algorithm, data); otp_hmac(algorithm, key, message) and
+// otp_hmac_{sha1,sha256,sha512,md5}; base32: otp_base32_encode /
+// otp_base32_decode / otp_is_valid_base32 / otp_secret_bytes; OTP:
+// otp_hotp_generate / otp_totp_generate / otp_steam_generate / otp_generate,
+// otp_hotp_verify / otp_totp_verify / otp_steam_verify / otp_verify,
+// otp_time_step / otp_step_start / otp_step_remaining / otp_counter_bytes /
+// otp_dynamic_truncate / otp_format_code / otp_steam_string; uri: OtpSchema,
+// otp_schema_default, otp_schema_public, otp_issuer_name, otp_parse_uri,
+// otp_uri; migration: otp_base64_decode, otp_migration_payload_uris,
+// otp_migration_uris.
+//
+// Errors are Result<_, Str> values whose text starts with the code:
+// E_OTP_ALGORITHM, E_OTP_DIGITS, E_OTP_PERIOD, E_OTP_COUNTER, E_OTP_TIME,
+// E_OTP_SECRET, E_OTP_URI, E_OTP_TYPE, E_OTP_CODE, E_OTP_HASH, E_OTP_WINDOW.
+// The SDK calls are only reached after otp_alg_id accepted the algorithm name.
+
+use core::*;
+use CryptoArchitectureKit::cryptoFramework::{createMac, createMd, createSymKeyGenerator, DataBlob};
+
+// ── algorithm names and the SDK cryptoFramework boundary ─────────────────────
+
+// 1..4 = the four algorithms Aigis accepts; 0 = not an OTP algorithm.
+fn otp_alg_id(algorithm: &Str) -> Int {
+    let trimmed = str_trim(algorithm);
+    let up = str_to_upper_ascii(&trimmed);
+    if up == "SHA1" || up == "SHA-1" {
+        return 1;
+    }
+    if up == "SHA256" || up == "SHA-256" {
+        return 2;
+    }
+    if up == "SHA512" || up == "SHA-512" {
+        return 3;
+    }
+    if up == "MD5" {
+        return 4;
+    }
+    return 0;
+}
+
+// The name the SDK's createMd / createMac take for an otp_alg_id value.
+fn otp_sdk_alg_name(id: Int) -> Str {
+    if id == 1 {
+        return "SHA1";
+    }
+    if id == 2 {
+        return "SHA256";
+    }
+    if id == 3 {
+        return "SHA512";
+    }
+    return "MD5";
+}
+
+// One digest through the SDK: createMd -> updateSync -> digestSync. Every one of
+// otp_sha1 / otp_sha256 / otp_sha512 / otp_md5 and the generic otp_digest is this
+// single SDK path (the named ones fix the algorithm).
+fn otp_digest_by_id(id: Int, data: &Bytes) -> Bytes {
+    let sdk_name = otp_sdk_alg_name(id);
+    let md = match createMd(&sdk_name) {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    match md.updateSync(DataBlob { data: data }) {
+        Ok(_) => { },
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let out = match md.digestSync() {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    return out.data;
+}
+
+pub fn otp_digest(algorithm: &Str, data: &Bytes) -> Result<Bytes, Str> {
+    let id = otp_alg_id(algorithm);
+    if id == 0 {
+        return Err(otp_algorithm_error(algorithm));
+    }
+    return Ok(otp_digest_by_id(id, data));
+}
+
+pub fn otp_sha1(data: &Bytes) -> Bytes {
+    return otp_digest_by_id(1, data);
+}
+
+pub fn otp_sha256(data: &Bytes) -> Bytes {
+    return otp_digest_by_id(2, data);
+}
+
+pub fn otp_sha512(data: &Bytes) -> Bytes {
+    return otp_digest_by_id(3, data);
+}
+
+pub fn otp_md5(data: &Bytes) -> Bytes {
+    return otp_digest_by_id(4, data);
+}
+
+// HMAC through the SDK: the key bytes become a SymKey via
+// SymKeyGenerator.convertKeySync, then Mac.initSync(key) -> updateSync(message)
+// -> doFinalSync() gives the tag. The SDK does key normalization (a key longer
+// than the block is hashed), ipad/opad folding and the block size.
+fn otp_hmac_by_id(id: Int, key: &Bytes, message: &Bytes) -> Bytes {
+    let kg = match createSymKeyGenerator("HMAC") {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let sym = match kg.convertKeySync(DataBlob { data: key }) {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let sdk_name = otp_sdk_alg_name(id);
+    let mac = match createMac(&sdk_name) {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    match mac.initSync(sym) {
+        Ok(_) => { },
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    match mac.updateSync(DataBlob { data: message }) {
+        Ok(_) => { },
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let out = match mac.doFinalSync() {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    return out.data;
+}
+
+// HMAC over the named digest. An unsupported algorithm is an error, never a
+// default: E_OTP_ALGORITHM prefixes the message.
+pub fn otp_hmac(algorithm: &Str, key: &Bytes, message: &Bytes) -> Result<Bytes, Str> {
+    let id = otp_alg_id(algorithm);
+    if id == 0 {
+        return Err(otp_algorithm_error(algorithm));
+    }
+    return Ok(otp_hmac_by_id(id, key, message));
+}
+
+pub fn otp_hmac_sha1(key: &Bytes, message: &Bytes) -> Bytes {
+    return otp_hmac_by_id(1, key, message);
+}
+
+pub fn otp_hmac_sha256(key: &Bytes, message: &Bytes) -> Bytes {
+    return otp_hmac_by_id(2, key, message);
+}
+
+pub fn otp_hmac_sha512(key: &Bytes, message: &Bytes) -> Bytes {
+    return otp_hmac_by_id(3, key, message);
+}
+
+pub fn otp_hmac_md5(key: &Bytes, message: &Bytes) -> Bytes {
+    return otp_hmac_by_id(4, key, message);
+}
+
+// ── RFC 4648 base32: the otpauth secret parameter ────────────────────────────
+
+fn otp_base32_digit(unit: Int) -> Int {
+    if unit >= 65 && unit <= 90 {
+        return unit - 65;
+    }
+    if unit >= 97 && unit <= 122 {
+        return unit - 97;
+    }
+    if unit >= 50 && unit <= 55 {
+        return unit - 24;
+    }
+    return -1;
+}
+
+pub fn otp_base32_encode(data: &Bytes) -> Str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = "";
+    let mut buffer = 0;
+    let mut bits = 0;
+    let mut i = 0;
+    while i < data.length() {
+        buffer = (buffer << 8) | (data[i] & 255);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out = out + str_char_at(alphabet, (buffer >> bits) & 31);
+        }
+        if bits > 0 {
+            buffer = buffer & ((1 << bits) - 1);
+        } else {
+            buffer = 0;
+        }
+        i += 1;
+    }
+    if bits > 0 {
+        out = out + str_char_at(alphabet, (buffer << (5 - bits)) & 31);
+    }
+    while out.length() % 8 != 0 {
+        out = out + "=";
+    }
+    return out;
+}
+
+// Lenient about case, whitespace and '=' padding (the Aigis b32decode does the
+// same); strict about non-alphabet characters and dangling bits.
+pub fn otp_base32_decode(text: &Str) -> Result<Bytes, Str> {
+    let out: List<Int> = [];
+    let mut buffer = 0;
+    let mut bits = 0;
+    let mut i = 0;
+    while i < text.length() {
+        let unit = str_code_unit_at(text, i);
+        if unit == 61 || unit == 32 || unit == 9 || unit == 10 || unit == 13 {
+            i += 1;
+            continue;
+        }
+        let digit = otp_base32_digit(unit);
+        if digit < 0 {
+            return Err("E_OTP_SECRET: invalid base32 character at index " + int_to_str(i));
+        }
+        buffer = (buffer << 5) | digit;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) & 255);
+            if bits > 0 {
+                buffer = buffer & ((1 << bits) - 1);
+            } else {
+                buffer = 0;
+            }
+        }
+        i += 1;
+    }
+    if bits >= 5 {
+        return Err("E_OTP_SECRET: base32 input has trailing bits that do not form a byte");
+    }
+    if bits > 0 && buffer != 0 {
+        return Err("E_OTP_SECRET: base32 input has non-zero padding bits");
+    }
+    return Ok(Bytes::from_list(out));
+}
+
+// The Aigis isValidBase32String: true only when the whole string decodes.
+pub fn otp_is_valid_base32(text: &Str) -> Bool {
+    match otp_base32_decode(text) {
+        Ok(v) => { return true; },
+        Err(e) => { return false; },
+    }
+}
+
+// Decode the otpauth secret and refuse the empty seed: an OTP over zero bytes is
+// never computed here.
+pub fn otp_secret_bytes(secret: &Str) -> Result<Bytes, Str> {
+    let decoded = otp_base32_decode(secret);
+    match decoded {
+        Err(e) => { return Err(e); },
+        Ok(bytes) => {
+            if bytes.length() == 0 {
+                return Err("E_OTP_SECRET: secret is empty");
+            }
+            return Ok(bytes);
+        },
+    }
+}
+
+// ── RFC 4226 dynamic truncation, formatting, counter and time steps ─────────
+
+pub fn otp_dynamic_truncate(hash: &Bytes) -> Result<Int, Str> {
+    let n = hash.length();
+    if n < 16 {
+        return Err("E_OTP_HASH: digest is shorter than 16 bytes");
+    }
+    let offset = hash[n - 1] & 15;
+    // RFC 4226 assumes a 20-byte HMAC-SHA1 digest. MD5's 16-byte digest (Aigis
+    // still accepts it for HOTP) can put the 4-byte window past the end. The
+    // Aigis expression reads a missing byte as JS undefined and & 0xff makes
+    // that zero, so a missing tail byte contributes 0 (never a negative index).
+    let b0 = hash[offset] & 127;
+    let mut b1 = 0;
+    let mut b2 = 0;
+    let mut b3 = 0;
+    if offset + 1 < n {
+        b1 = hash[offset + 1] & 255;
+    }
+    if offset + 2 < n {
+        b2 = hash[offset + 2] & 255;
+    }
+    if offset + 3 < n {
+        b3 = hash[offset + 3] & 255;
+    }
+    return Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+}
+
+fn otp_pow10(digits: Int) -> Int {
+    let mut value = 1;
+    let mut i = 0;
+    while i < digits {
+        value = value * 10;
+        i += 1;
+    }
+    return value;
+}
+
+// Decimal, zero padded to exactly digits characters. 1 <= digits <= 10.
+pub fn otp_format_code(otp: Int, digits: Int) -> Str {
+    let mut value = otp;
+    if digits < 10 {
+        let modulo = otp_pow10(digits);
+        value = otp % modulo;
+    }
+    let mut out = int_to_str(value);
+    while out.length() < digits {
+        out = "0" + out;
+    }
+    return out;
+}
+
+// 8-byte big-endian HOTP counter (RFC 4226 section 5.2).
+pub fn otp_counter_bytes(counter: Int) -> Result<Bytes, Str> {
+    if counter < 0 {
+        return Err("E_OTP_COUNTER: counter must be non-negative");
+    }
+    let mut out: List<Int> = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut value = counter;
+    let mut i = 7;
+    while i >= 0 {
+        out[i] = value % 256;
+        value = int_div(value, 256);
+        i -= 1;
+    }
+    return Ok(Bytes::from_list(out));
+}
+
+// floor(now_unix / period): the RFC 6238 time step. now_unix is injected by the
+// caller (the Aigis adapter passes Date.now() / 1000); this module never reads a
+// wall clock, so every vector is reproducible from this argument alone.
+pub fn otp_time_step(now_unix: Int, period: Int) -> Result<Int, Str> {
+    if period <= 0 {
+        return Err("E_OTP_PERIOD: period must be a positive number of seconds");
+    }
+    if now_unix < 0 {
+        return Err("E_OTP_TIME: unix time must be non-negative");
+    }
+    return Ok(int_div(now_unix, period));
+}
+
+// Digits left in the current step: period - (now % period).
+pub fn otp_step_remaining(now_unix: Int, period: Int) -> Result<Int, Str> {
+    if period <= 0 {
+        return Err("E_OTP_PERIOD: period must be a positive number of seconds");
+    }
+    if now_unix < 0 {
+        return Err("E_OTP_TIME: unix time must be non-negative");
+    }
+    return Ok(period - (now_unix % period));
+}
+
+// The Steam alphabet: 5 characters, base 26, least significant letter first.
+pub fn otp_steam_string(otp: Int, digits: Int) -> Str {
+    let alphabet = "23456789BCDFGHJKMNPQRTVWXY";
+    let mut out = "";
+    let mut value = otp;
+    let mut i = 0;
+    while i < digits {
+        out = out + str_char_at(alphabet, value % 26);
+        value = int_div(value, 26);
+        i += 1;
+    }
+    return out;
+}
+
+// ── generation ────────────────────────────────────────────────────────────────
+
+fn otp_algorithm_error(algorithm: &Str) -> Str {
+    return "E_OTP_ALGORITHM: unsupported OTP algorithm '" + algorithm
+        + "' (expected SHA1, SHA256, SHA512 or MD5)";
+}
+
+fn otp_digits_error(digits: Int) -> Str {
+    return "E_OTP_DIGITS: digits must be between 1 and 10, got " + int_to_str(digits);
+}
+
+fn otp_check_digits(digits: Int) -> Bool {
+    return digits >= 1 && digits <= 10;
+}
+
+pub fn otp_hotp_generate(secret: &Bytes, algorithm: &Str, digits: Int, counter: Int) -> Result<Str, Str> {
+    if secret.length() == 0 {
+        return Err("E_OTP_SECRET: secret is empty");
+    }
+    if !otp_check_digits(digits) {
+        return Err(otp_digits_error(digits));
+    }
+    if counter < 0 {
+        return Err("E_OTP_COUNTER: counter must be non-negative");
+    }
+    let id = otp_alg_id(algorithm);
+    if id == 0 {
+        return Err(otp_algorithm_error(algorithm));
+    }
+    let counter_result = otp_counter_bytes(counter);
+    let counter_bytes = match counter_result {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let hash = otp_hmac_by_id(id, secret, &counter_bytes);
+    let truncated = otp_dynamic_truncate(&hash);
+    let value = match truncated {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    return Ok(otp_format_code(value, digits));
+}
+
+pub fn otp_totp_generate(secret: &Bytes, algorithm: &Str, digits: Int, period: Int,
+                         now_unix: Int, next: Bool) -> Result<Str, Str> {
+    let step_result = otp_time_step(now_unix, period);
+    let step = match step_result {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let mut counter = step;
+    if next {
+        counter = counter + 1;
+    }
+    return otp_hotp_generate(secret, algorithm, digits, counter);
+}
+
+// One Steam code at a given counter: HMAC-SHA1 -> dynamic truncation -> the
+// Steam alphabet (5 characters, least significant letter first).
+fn otp_steam_for_counter(secret: &Bytes, counter: Int) -> Result<Str, Str> {
+    if secret.length() == 0 {
+        return Err("E_OTP_SECRET: secret is empty");
+    }
+    let counter_result = otp_counter_bytes(counter);
+    let counter_bytes = match counter_result {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let hash = otp_hmac_by_id(1, secret, &counter_bytes);
+    let truncated = otp_dynamic_truncate(&hash);
+    match truncated {
+        Ok(value) => { return Ok(otp_steam_string(value, 5)); },
+        Err(e) => { return Err(e); },
+    }
+}
+
+pub fn otp_steam_generate(secret: &Bytes, now_unix: Int, next: Bool) -> Result<Str, Str> {
+    let step_result = otp_time_step(now_unix, 30);
+    let step = match step_result {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let mut counter = step;
+    if next {
+        counter = counter + 1;
+    }
+    return otp_steam_for_counter(secret, counter);
+}
+
+
+// ── percent encoding / UTF-8 (otpauth URI labels, RFC 3986) ─────────────────
+
+fn otp_hex_value(unit: Int) -> Int {
+    if unit >= 48 && unit <= 57 {
+        return unit - 48;
+    }
+    if unit >= 65 && unit <= 70 {
+        return unit - 55;
+    }
+    if unit >= 97 && unit <= 102 {
+        return unit - 87;
+    }
+    return -1;
+}
+
+fn otp_utf8_push(out: &mut List<Int>, cp: Int) {
+    if cp < 128 {
+        out.push(cp);
+    } else if cp < 2048 {
+        out.push(192 + (cp >> 6));
+        out.push(128 + (cp & 63));
+    } else if cp < 65536 {
+        out.push(224 + (cp >> 12));
+        out.push(128 + ((cp >> 6) & 63));
+        out.push(128 + (cp & 63));
+    } else {
+        out.push(240 + (cp >> 18));
+        out.push(128 + ((cp >> 12) & 63));
+        out.push(128 + ((cp >> 6) & 63));
+        out.push(128 + (cp & 63));
+    }
+}
+
+fn otp_utf8_bytes(text: &Str) -> List<Int> {
+    let mut out: List<Int> = [];
+    let n = text.length();
+    let mut i = 0;
+    while i < n {
+        let unit = str_code_unit_at(text, i);
+        let mut cp = unit;
+        if unit >= 55296 && unit <= 56319 && i + 1 < n {
+            let low = str_code_unit_at(text, i + 1);
+            if low >= 56320 && low <= 57343 {
+                cp = 65536 + (unit - 55296) * 1024 + (low - 56320);
+                i += 1;
+            } else {
+                cp = 65533;
+            }
+        } else if unit >= 56320 && unit <= 57343 {
+            cp = 65533;
+        }
+        otp_utf8_push(&mut out, cp);
+        i += 1;
+    }
+    return out;
+}
+
+fn otp_utf8_continue(bytes: &List<Int>, at: Int) -> Bool {
+    if at < 0 || at >= bytes.length() {
+        return false;
+    }
+    let b = bytes[at] & 255;
+    return b >= 128 && b <= 191;
+}
+
+fn otp_decode_utf8(bytes: &List<Int>) -> Result<Str, Str> {
+    let n = bytes.length();
+    let mut out = "";
+    let mut i = 0;
+    while i < n {
+        let first = bytes[i] & 255;
+        if first < 128 {
+            out = out + Str::from_code_point(first);
+            i += 1;
+        } else if first >= 194 && first <= 223 {
+            if i + 1 >= n || !otp_utf8_continue(bytes, i + 1) {
+                return Err("E_OTP_URI: invalid UTF-8 in percent-decoded text");
+            }
+            let cp = (first - 192) * 64 + (bytes[i + 1] & 255) - 128;
+            out = out + Str::from_code_point(cp);
+            i += 2;
+        } else if first >= 224 && first <= 239 {
+            if i + 2 >= n || !otp_utf8_continue(bytes, i + 1) || !otp_utf8_continue(bytes, i + 2) {
+                return Err("E_OTP_URI: invalid UTF-8 in percent-decoded text");
+            }
+            let cp = (first - 224) * 4096 + ((bytes[i + 1] & 255) - 128) * 64 + (bytes[i + 2] & 255) - 128;
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return Err("E_OTP_URI: invalid UTF-8 in percent-decoded text");
+            }
+            out = out + Str::from_code_point(cp);
+            i += 3;
+        } else if first >= 240 && first <= 244 {
+            if i + 3 >= n || !otp_utf8_continue(bytes, i + 1) || !otp_utf8_continue(bytes, i + 2)
+                || !otp_utf8_continue(bytes, i + 3) {
+                return Err("E_OTP_URI: invalid UTF-8 in percent-decoded text");
+            }
+            let cp = (first - 240) * 262144 + ((bytes[i + 1] & 255) - 128) * 4096
+                + ((bytes[i + 2] & 255) - 128) * 64 + (bytes[i + 3] & 255) - 128;
+            if cp < 65536 || cp > 1114111 {
+                return Err("E_OTP_URI: invalid UTF-8 in percent-decoded text");
+            }
+            out = out + Str::from_code_point(cp);
+            i += 4;
+        } else {
+            return Err("E_OTP_URI: invalid UTF-8 in percent-decoded text");
+        }
+    }
+    return Ok(out);
+}
+
+fn otp_percent_decode(text: &Str) -> Result<Str, Str> {
+    let n = text.length();
+    let mut bytes: List<Int> = [];
+    let mut i = 0;
+    while i < n {
+        let unit = str_code_unit_at(text, i);
+        if unit == 37 {
+            if i + 2 >= n {
+                return Err("E_OTP_URI: truncated percent escape");
+            }
+            let hi = otp_hex_value(str_code_unit_at(text, i + 1));
+            let lo = otp_hex_value(str_code_unit_at(text, i + 2));
+            if hi < 0 || lo < 0 {
+                return Err("E_OTP_URI: invalid percent escape");
+            }
+            bytes.push(hi * 16 + lo);
+            i += 3;
+        } else if unit < 128 {
+            bytes.push(unit);
+            i += 1;
+        } else {
+            let mut cp = unit;
+            if unit >= 55296 && unit <= 56319 && i + 1 < n {
+                let low = str_code_unit_at(text, i + 1);
+                if low >= 56320 && low <= 57343 {
+                    cp = 65536 + (unit - 55296) * 1024 + (low - 56320);
+                    i += 1;
+                } else {
+                    cp = 65533;
+                }
+            } else if unit >= 56320 && unit <= 57343 {
+                cp = 65533;
+            }
+            otp_utf8_push(&mut bytes, cp);
+            i += 1;
+        }
+    }
+    return otp_decode_utf8(bytes);
+}
+
+fn otp_uri_unreserved(unit: Int) -> Bool {
+    if unit >= 65 && unit <= 90 {
+        return true;
+    }
+    if unit >= 97 && unit <= 122 {
+        return true;
+    }
+    if unit >= 48 && unit <= 57 {
+        return true;
+    }
+    return unit == 45 || unit == 95 || unit == 46 || unit == 33 || unit == 126
+        || unit == 42 || unit == 39 || unit == 40 || unit == 41;
+}
+
+// RFC 3986 percent-encoding of a URI component: unreserved stays, everything
+// else becomes %XX (UTF-8), so a literal space or CJK label survives a round trip.
+fn otp_uri_encode(text: &Str) -> Str {
+    let bytes = otp_utf8_bytes(text);
+    let hex = "0123456789ABCDEF";
+    let mut out = "";
+    let mut i = 0;
+    while i < bytes.length() {
+        let b = bytes[i] & 255;
+        if b < 128 && otp_uri_unreserved(b) {
+            out = out + Str::from_char_code(b);
+        } else {
+            out = out + "%" + str_char_at(hex, b >> 4) + str_char_at(hex, b & 15);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ── OtpSchema and otpauth:// URI ────────────────────────────────────────────
+
+pub struct OtpSchema {
+    pub kind: Str,
+    pub name: Str,
+    pub issuer: Str,
+    pub secret: Str,
+    pub algorithm: Str,
+    pub digits: Int,
+    pub period: Int,
+    pub counter: Int,
+    pub note: Str,
+}
+
+pub fn otp_schema_default() -> OtpSchema {
+    return OtpSchema {
+        kind: "totp",
+        name: "",
+        issuer: "",
+        secret: "",
+        algorithm: "SHA1",
+        digits: 6,
+        period: 30,
+        counter: 0,
+        note: "",
+    };
+}
+
+
+// The Aigis OTP.schema getter: a copy whose secret field is erased. The full
+// record (secret included) is what the parse result itself carries, the Aigis
+// secret_leaked_schema equivalent.
+pub fn otp_schema_public(schema: &OtpSchema) -> OtpSchema {
+    return OtpSchema {
+        kind: schema.kind,
+        name: schema.name,
+        issuer: schema.issuer,
+        secret: "",
+        algorithm: schema.algorithm,
+        digits: schema.digits,
+        period: schema.period,
+        counter: schema.counter,
+        note: schema.note,
+    };
+}
+
+// The Aigis issuerNameToString: the display key "issuer:name".
+pub fn otp_issuer_name(issuer: &Str, name: &Str) -> Str {
+    return issuer + ":" + name;
+}
+
+fn otp_scan(text: &Str, unit: Int, from: Int) -> Int {
+    let mut i = from;
+    while i < text.length() {
+        if str_code_unit_at(text, i) == unit {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn otp_list_get(keys: &List<Str>, vals: &List<Str>, key: &Str) -> Option<Str> {
+    let mut i = 0;
+    while i < keys.length() {
+        if keys[i] == key {
+            return Some(vals[i]);
+        }
+        i += 1;
+    }
+    return None;
+}
+
+fn otp_parse_positive_int(text: &Str) -> Option<Int> {
+    let s = str_trim(text);
+    if s.length() == 0 {
+        return None;
+    }
+    let mut value = 0;
+    let mut i = 0;
+    while i < s.length() {
+        let unit = str_code_unit_at(s, i);
+        if unit < 48 || unit > 57 {
+            return None;
+        }
+        value = value * 10 + (unit - 48);
+        i += 1;
+    }
+    return Some(value);
+}
+
+struct OtpQueryPair {
+    pub present: Bool,
+    pub key: Str,
+    pub value: Str,
+    pub err: Str,
+}
+
+fn otp_decode_query_pair(part: &Str) -> OtpQueryPair {
+    if part.length() == 0 {
+        return OtpQueryPair { present: false, key: "", value: "", err: "" };
+    }
+    let eq = otp_scan(part, 61, 0);
+    let mut raw_key = str_slice_units(part, 0, part.length());
+    let mut raw_val = "";
+    if eq >= 0 {
+        raw_key = str_slice_units(part, 0, eq);
+        raw_val = str_slice_units(part, eq + 1, part.length());
+    }
+    let dk = otp_percent_decode(&raw_key);
+    match dk {
+        Ok(k) => {
+            let dv = otp_percent_decode(&raw_val);
+            match dv {
+                Ok(v) => { return OtpQueryPair { present: true, key: k, value: v, err: "" }; },
+                Err(e) => { return OtpQueryPair { present: true, key: "", value: "", err: e }; },
+            }
+        },
+        Err(e) => { return OtpQueryPair { present: true, key: "", value: "", err: e }; },
+    }
+}
+
+// Split "&"-separated query pairs into parallel key/value lists. Returns "" on
+// success, or the E_OTP_URI message to hand back to otp_parse_uri.
+fn otp_parse_query(query: &Str, keys: &mut List<Str>, vals: &mut List<Str>) -> Str {
+    if query.length() == 0 {
+        return "";
+    }
+    let parts = str_split(query, "&");
+    let mut i = 0;
+    while i < parts.length() {
+        let pair = otp_decode_query_pair(&parts[i]);
+        if pair.err != "" {
+            return pair.err;
+        }
+        if pair.present {
+            keys.push(pair.key);
+            vals.push(pair.value);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn otp_label_issuer(label: &Str) -> Str {
+    let colon = otp_scan(label, 58, 0);
+    if colon < 0 {
+        return "";
+    }
+    return str_slice_units(label, 0, colon);
+}
+
+fn otp_label_name(label: &Str) -> Str {
+    let colon = otp_scan(label, 58, 0);
+    if colon < 0 {
+        return str_slice_units(label, 0, label.length());
+    }
+    let after = str_slice_units(label, colon + 1, label.length());
+    if after.length() > 0 {
+        return after;
+    }
+    return str_slice_units(label, 0, colon);
+}
+
+// Apply the query parameters over the defaults and label fields. A malformed
+// value is an explicit E_OTP_* error; Steam fixes its own SHA1/30/5 triple last.
+fn otp_apply_query(mut schema: OtpSchema, keys: &List<Str>, vals: &List<Str>) -> Result<OtpSchema, Str> {
+    let issuer_opt = otp_list_get(keys, vals, "issuer");
+    match issuer_opt {
+        Some(v) => { schema.issuer = v; },
+        None => { },
+    }
+    let secret_opt = otp_list_get(keys, vals, "secret");
+    match secret_opt {
+        Some(v) => { schema.secret = v; },
+        None => { },
+    }
+    let note_opt = otp_list_get(keys, vals, "note");
+    match note_opt {
+        Some(v) => { schema.note = v; },
+        None => { },
+    }
+    let alg_opt = otp_list_get(keys, vals, "algorithm");
+    match alg_opt {
+        Some(v) => {
+            if otp_alg_id(&v) == 0 {
+                return Err(otp_algorithm_error(&v));
+            }
+            schema.algorithm = str_to_upper_ascii(&v);
+        },
+        None => { },
+    }
+    let digits_opt = otp_list_get(keys, vals, "digits");
+    match digits_opt {
+        Some(v) => {
+            let parsed = otp_parse_positive_int(&v);
+            match parsed {
+                Some(d) => {
+                    if !otp_check_digits(d) {
+                        return Err(otp_digits_error(d));
+                    }
+                    schema.digits = d;
+                },
+                None => { return Err("E_OTP_DIGITS: digits is not a number: '" + v + "'"); },
+            }
+        },
+        None => { },
+    }
+    let period_opt = otp_list_get(keys, vals, "period");
+    match period_opt {
+        Some(v) => {
+            let parsed = otp_parse_positive_int(&v);
+            match parsed {
+                Some(p) => {
+                    if p <= 0 {
+                        return Err("E_OTP_PERIOD: period must be a positive number of seconds");
+                    }
+                    schema.period = p;
+                },
+                None => { return Err("E_OTP_PERIOD: period is not a number: '" + v + "'"); },
+            }
+        },
+        None => { },
+    }
+    let counter_opt = otp_list_get(keys, vals, "counter");
+    match counter_opt {
+        Some(v) => {
+            let parsed = otp_parse_positive_int(&v);
+            match parsed {
+                Some(c) => { schema.counter = c; },
+                None => { return Err("E_OTP_COUNTER: counter is not a number: '" + v + "'"); },
+            }
+        },
+        None => { },
+    }
+    if schema.kind == "steam" {
+        schema.algorithm = "SHA1";
+        schema.digits = 5;
+        schema.period = 30;
+    }
+    return Ok(schema);
+}
+
+pub fn otp_parse_uri(uri: &Str) -> Result<OtpSchema, Str> {
+    if !str_starts_with(uri, "otpauth://") {
+        return Err("E_OTP_URI: expected a URI starting with otpauth://");
+    }
+    let n = uri.length();
+    let slash = otp_scan(uri, 47, 10);
+    if slash < 0 {
+        return Err("E_OTP_URI: missing '/' after the OTP type");
+    }
+    let kind_raw = str_slice_units(uri, 10, slash);
+    let kind_lower = str_to_lower_ascii(&kind_raw);
+    if kind_lower != "totp" && kind_lower != "hotp" && kind_lower != "steam" {
+        return Err("E_OTP_TYPE: unsupported OTP type '" + kind_raw + "'");
+    }
+    let qmark = otp_scan(uri, 63, slash + 1);
+    let mut label_end = n;
+    if qmark >= 0 {
+        label_end = qmark;
+    }
+    let raw_label = str_slice_units(uri, slash + 1, label_end);
+    let label = match otp_percent_decode(&raw_label) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let mut schema = otp_schema_default();
+    schema.kind = kind_lower;
+    schema.name = otp_label_name(&label);
+    schema.issuer = otp_label_issuer(&label);
+    let mut keys: List<Str> = [];
+    let mut vals: List<Str> = [];
+    if qmark >= 0 {
+        let q = str_slice_units(uri, qmark + 1, n);
+        let qerr = otp_parse_query(&q, &mut keys, &mut vals);
+        if qerr != "" {
+            return Err(qerr);
+        }
+    }
+    return otp_apply_query(schema, &keys, &vals);
+}
+
+// Render the URI in the Aigis field order. Labels are percent-encoded per
+// component (RFC 3986); the recorded values round-trip through otp_parse_uri.
+pub fn otp_uri(schema: &OtpSchema) -> Str {
+    let mut out = "otpauth://" + schema.kind + "/";
+    out = out + otp_uri_encode(&schema.issuer) + ":" + otp_uri_encode(&schema.name) + "?";
+    out = out + "algorithm=" + otp_uri_encode(&schema.algorithm) + "&";
+    if schema.kind == "hotp" {
+        out = out + "counter=" + int_to_str(schema.counter) + "&";
+    } else {
+        out = out + "period=" + int_to_str(schema.period) + "&";
+    }
+    out = out + "digits=" + int_to_str(schema.digits);
+    out = out + "&issuer=" + otp_uri_encode(&schema.issuer);
+    out = out + "&secret=" + otp_uri_encode(&schema.secret);
+    return out;
+}
+
+// Dispatch generation on the parsed schema. now_unix is the adapter-supplied
+// epoch seconds (the Aigis adapter passes Date.now() / 1000); the next flag asks
+// for the following step and mirrors TOTP.generateOTP(secret, true).
+pub fn otp_generate(schema: &OtpSchema, secret: &Bytes, now_unix: Int, next: Bool) -> Result<Str, Str> {
+    if schema.kind == "totp" {
+        return otp_totp_generate(secret, &schema.algorithm, schema.digits, schema.period, now_unix, next);
+    }
+    if schema.kind == "hotp" {
+        return otp_hotp_generate(secret, &schema.algorithm, schema.digits, schema.counter);
+    }
+    if schema.kind == "steam" {
+        return otp_steam_generate(secret, now_unix, next);
+    }
+    return Err("E_OTP_TYPE: unsupported OTP type '" + schema.kind + "'");
+}
+
+// ── verification (window + constant-time compare) ───────────────────────────
+
+// Compare two equal-length digit strings without an early exit on the first
+// mismatch. Length mismatch is a fast false (the length is public).
+pub fn otp_code_equals(a: &Str, b: &Str) -> Bool {
+    let n = a.length();
+    if n != b.length() {
+        return false;
+    }
+    let mut diff = 0;
+    let mut i = 0;
+    while i < n {
+        diff = diff | (str_code_unit_at(a, i) ^ str_code_unit_at(b, i));
+        i += 1;
+    }
+    return diff == 0;
+}
+
+// HOTP: try counter .. counter+window; the answer is the matched counter.
+pub fn otp_hotp_verify(secret: &Bytes, algorithm: &Str, digits: Int, code: &Str,
+                       counter: Int, window: Int) -> Result<Option<Int>, Str> {
+    if window < 0 {
+        return Err("E_OTP_WINDOW: verification window must be non-negative");
+    }
+    if code.length() != digits {
+        return Err("E_OTP_CODE: code length " + int_to_str(code.length())
+            + " does not match digits " + int_to_str(digits));
+    }
+    let mut delta = 0;
+    while delta <= window {
+        let candidate = otp_hotp_generate(secret, algorithm, digits, counter + delta);
+        match candidate {
+            Ok(text) => {
+                if otp_code_equals(code, &text) {
+                    return Ok(Some(counter + delta));
+                }
+            },
+            Err(e) => { return Err(e); },
+        }
+        delta += 1;
+    }
+    return Ok(None);
+}
+
+// TOTP: check the current step first, then -1/+1, -2/+2, ... up to skew steps.
+// The answer is the signed step offset of the match (0 = the current step).
+pub fn otp_totp_verify(secret: &Bytes, algorithm: &Str, digits: Int, period: Int,
+                       code: &Str, now_unix: Int, skew: Int) -> Result<Option<Int>, Str> {
+    if skew < 0 {
+        return Err("E_OTP_WINDOW: verification skew must be non-negative");
+    }
+    if code.length() != digits {
+        return Err("E_OTP_CODE: code length " + int_to_str(code.length())
+            + " does not match digits " + int_to_str(digits));
+    }
+    let step_result = otp_time_step(now_unix, period);
+    let step = match step_result {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let current = otp_hotp_generate(secret, algorithm, digits, step);
+    match current {
+        Ok(text) => {
+            if otp_code_equals(code, &text) {
+                return Ok(Some(0));
+            }
+        },
+        Err(e) => { return Err(e); },
+    }
+    let mut k = 1;
+    while k <= skew {
+        if step >= k {
+            let back = otp_hotp_generate(secret, algorithm, digits, step - k);
+            match back {
+                Ok(text) => {
+                    if otp_code_equals(code, &text) {
+                        return Ok(Some(0 - k));
+                    }
+                },
+                Err(e) => { return Err(e); },
+            }
+        }
+        let ahead = otp_hotp_generate(secret, algorithm, digits, step + k);
+        match ahead {
+            Ok(text) => {
+                if otp_code_equals(code, &text) {
+                    return Ok(Some(k));
+                }
+            },
+            Err(e) => { return Err(e); },
+        }
+        k += 1;
+    }
+    return Ok(None);
+}
+
+pub fn otp_steam_verify(secret: &Bytes, code: &Str, now_unix: Int, skew: Int) -> Result<Option<Int>, Str> {
+    if skew < 0 {
+        return Err("E_OTP_WINDOW: verification skew must be non-negative");
+    }
+    if code.length() != 5 {
+        return Err("E_OTP_CODE: Steam codes are 5 characters");
+    }
+    let step_result = otp_time_step(now_unix, 30);
+    let step = match step_result {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let mut k = 0;
+    while k <= skew {
+        let ahead = otp_steam_for_counter(secret, step + k);
+        match ahead {
+            Ok(text) => {
+                if otp_code_equals(code, &text) {
+                    return Ok(Some(k));
+                }
+            },
+            Err(e) => { return Err(e); },
+        }
+        if k > 0 && step >= k {
+            let back = otp_steam_for_counter(secret, step - k);
+            match back {
+                Ok(text) => {
+                    if otp_code_equals(code, &text) {
+                        return Ok(Some(0 - k));
+                    }
+                },
+                Err(e) => { return Err(e); },
+            }
+        }
+        k += 1;
+    }
+    return Ok(None);
+}
+
+pub fn otp_verify(schema: &OtpSchema, secret: &Bytes, code: &Str, now_unix: Int, skew: Int) -> Result<Option<Int>, Str> {
+    if schema.kind == "totp" {
+        return otp_totp_verify(secret, &schema.algorithm, schema.digits, schema.period, code, now_unix, skew);
+    }
+    if schema.kind == "hotp" {
+        return otp_hotp_verify(secret, &schema.algorithm, schema.digits, code, schema.counter, skew);
+    }
+    if schema.kind == "steam" {
+        return otp_steam_verify(secret, code, now_unix, skew);
+    }
+    return Err("E_OTP_TYPE: unsupported OTP type '" + schema.kind + "'");
+}
+
+// Start of the step containing now_unix: the Aigis widget freshness test
+// (timestamp - timestamp % period) is this value times 1000.
+pub fn otp_step_start(now_unix: Int, period: Int) -> Result<Int, Str> {
+    let step_result = otp_time_step(now_unix, period);
+    let step = match step_result {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    return Ok(step * period);
+}
+
+
+// ── base64 (RFC 4648) and the otpauth-migration payload ──────────────────────
+
+fn otp_b64_value(unit: Int) -> Int {
+    if unit >= 65 && unit <= 90 {
+        return unit - 65;
+    }
+    if unit >= 97 && unit <= 122 {
+        return unit - 71;
+    }
+    if unit >= 48 && unit <= 57 {
+        return unit + 4;
+    }
+    if unit == 43 {
+        return 62;
+    }
+    if unit == 47 {
+        return 63;
+    }
+    return -1;
+}
+
+// Standard base64 decode with '=' padding and optional whitespace. URL-safe
+// '-'/'_' are accepted too. Anything else is E_OTP_URI, never silently skipped.
+pub fn otp_base64_decode(text: &Str) -> Result<Bytes, Str> {
+    let out: List<Int> = [];
+    let mut acc = 0;
+    let mut bits = 0;
+    let mut pad = 0;
+    let mut i = 0;
+    while i < text.length() {
+        let unit = str_code_unit_at(text, i);
+        if unit == 32 || unit == 9 || unit == 10 || unit == 13 {
+            i += 1;
+            continue;
+        }
+        if unit == 61 {
+            pad += 1;
+            i += 1;
+            continue;
+        }
+        let mut v = otp_b64_value(unit);
+        if unit == 45 {
+            v = 62;
+        }
+        if unit == 95 {
+            v = 63;
+        }
+        if v < 0 {
+            return Err("E_OTP_URI: invalid base64 character at index " + int_to_str(i));
+        }
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) & 255);
+            if bits > 0 {
+                acc = acc & ((1 << bits) - 1);
+            } else {
+                acc = 0;
+            }
+        }
+        i += 1;
+    }
+    if bits >= 6 {
+        return Err("E_OTP_URI: truncated base64 quantum");
+    }
+    if bits > 0 && acc != 0 {
+        return Err("E_OTP_URI: base64 input has non-zero padding bits");
+    }
+    if pad > 2 {
+        return Err("E_OTP_URI: too much base64 padding");
+    }
+    return Ok(Bytes::from_list(out));
+}
+
+struct OtpPbVarint {
+    pub next: Int,
+    pub value: Int,
+    pub err: Str,
+}
+
+// LEB128 (protobuf varint). The Aigis decoder reversed the bytes and masked the
+// continuation bits, which is only right for a single-byte varint; this is the
+// actual little-endian base-128 reading (same answer for values < 128).
+fn otp_pb_read_varint(data: &Bytes, start: Int) -> OtpPbVarint {
+    let mut pos = start;
+    let mut shift = 0;
+    let mut value = 0;
+    let mut mult = 1;
+    while pos < data.length() {
+        let b = data[pos] & 255;
+        value = value + (b & 127) * mult;
+        pos += 1;
+        if b < 128 {
+            return OtpPbVarint { next: pos, value: value, err: "" };
+        }
+        shift += 7;
+        mult = mult * 128;
+        if shift > 35 {
+            return OtpPbVarint { next: pos, value: 0, err: "E_OTP_URI: protobuf varint is too long" };
+        }
+    }
+    return OtpPbVarint { next: pos, value: 0, err: "E_OTP_URI: truncated protobuf varint" };
+}
+
+fn otp_bytes_range(data: &Bytes, from: Int, to: Int) -> Bytes {
+    let out: List<Int> = [];
+    let mut i = from;
+    while i < to {
+        out.push(data[i] & 255);
+        i += 1;
+    }
+    return Bytes::from_list(out);
+}
+
+// A Bytes view as the List<Int> the UTF-8 decoder consumes (it walks code units).
+fn otp_bytes_list(data: &Bytes) -> List<Int> {
+    let mut out: List<Int> = [];
+    let mut i = 0;
+    while i < data.length() {
+        out.push(data[i] & 255);
+        i += 1;
+    }
+    return out;
+}
+
+fn otp_migration_algorithm_name(algorithm: Int) -> Str {
+    if algorithm == 1 {
+        return "SHA1";
+    }
+    if algorithm == 2 {
+        return "SHA256";
+    }
+    if algorithm == 3 {
+        return "SHA512";
+    }
+    if algorithm == 4 {
+        return "MD5";
+    }
+    // Google's OtpParameters.algorithm "UNSPECIFIED" (0) has no chosen digest;
+    // Aigis maps it to SHA256 (googleAuth.ets algorithmEnumToString default).
+    return "SHA256";
+}
+
+// One OtpParameters entry from the Google Authenticator migration payload.
+fn otp_migration_entry_uri(sub: &Bytes) -> Result<Str, Str> {
+    let secret: List<Int> = [];
+    let mut name = "";
+    let mut issuer = "";
+    let mut algorithm = 0;
+    let mut digits_code = 0;
+    let mut kind_code = 0;
+    let mut counter = 0;
+    let n = sub.length();
+    let mut pos = 0;
+    while pos < n {
+        let tag = otp_pb_read_varint(sub, pos);
+        if tag.err != "" {
+            return Err(tag.err);
+        }
+        pos = tag.next;
+        let wire = tag.value & 7;
+        let field = int_div(tag.value - (tag.value % 8), 8);
+        if wire == 0 {
+            let v = otp_pb_read_varint(sub, pos);
+            if v.err != "" {
+                return Err(v.err);
+            }
+            pos = v.next;
+            if field == 4 {
+                algorithm = v.value;
+            } else if field == 5 {
+                digits_code = v.value;
+            } else if field == 6 {
+                kind_code = v.value;
+            } else if field == 7 {
+                counter = v.value;
+            }
+        } else if wire == 2 {
+            let len = otp_pb_read_varint(sub, pos);
+            if len.err != "" {
+                return Err(len.err);
+            }
+            pos = len.next;
+            if len.value < 0 || pos + len.value > n {
+                return Err("E_OTP_URI: protobuf length runs past its message");
+            }
+            if field == 1 {
+                let mut k = pos;
+                while k < pos + len.value {
+                    secret.push(sub[k] & 255);
+                    k += 1;
+                }
+            } else if field == 2 {
+                let raw = otp_bytes_range(sub, pos, pos + len.value);
+                let raw_list = otp_bytes_list(&raw);
+                let decoded = otp_decode_utf8(&raw_list);
+                match decoded {
+                    Ok(v) => { name = v; },
+                    Err(e) => { return Err(e); },
+                }
+            } else if field == 3 {
+                let raw = otp_bytes_range(sub, pos, pos + len.value);
+                let raw_list = otp_bytes_list(&raw);
+                let decoded = otp_decode_utf8(&raw_list);
+                match decoded {
+                    Ok(v) => { issuer = v; },
+                    Err(e) => { return Err(e); },
+                }
+            }
+            pos += len.value;
+        } else if wire == 5 {
+            pos += 4;
+        } else if wire == 1 {
+            pos += 8;
+        } else {
+            return Err("E_OTP_URI: unsupported protobuf wire type " + int_to_str(wire));
+        }
+    }
+    let mut kind = "totp";
+    if kind_code == 1 {
+        kind = "hotp";
+    }
+    let mut digits = 6;
+    if digits_code == 2 {
+        digits = 8;
+    }
+    let alg = otp_migration_algorithm_name(algorithm);
+    let secret_b32 = otp_base32_encode(Bytes::from_list(secret));
+    let mut uri = "otpauth://" + kind + "/";
+    uri = uri + otp_uri_encode(&issuer) + ":" + otp_uri_encode(&name) + "?";
+    uri = uri + "algorithm=" + alg + "&digits=" + int_to_str(digits);
+    uri = uri + "&counter=" + int_to_str(counter);
+    uri = uri + "&issuer=" + otp_uri_encode(&issuer);
+    uri = uri + "&secret=" + otp_uri_encode(&secret_b32);
+    return Ok(uri);
+}
+
+// The protobuf body of a MigrationPayload (field 1 repeated OtpParameters).
+pub fn otp_migration_payload_uris(payload: &Bytes) -> Result<List<Str>, Str> {
+    let uris: List<Str> = [];
+    let n = payload.length();
+    let mut pos = 0;
+    while pos < n {
+        let tag = otp_pb_read_varint(payload, pos);
+        if tag.err != "" {
+            return Err(tag.err);
+        }
+        pos = tag.next;
+        let wire = tag.value & 7;
+        let field = int_div(tag.value - (tag.value % 8), 8);
+        if wire == 0 {
+            let v = otp_pb_read_varint(payload, pos);
+            if v.err != "" {
+                return Err(v.err);
+            }
+            pos = v.next;
+        } else if wire == 2 {
+            let len = otp_pb_read_varint(payload, pos);
+            if len.err != "" {
+                return Err(len.err);
+            }
+            pos = len.next;
+            if len.value < 0 || pos + len.value > n {
+                return Err("E_OTP_URI: protobuf length runs past the payload");
+            }
+            if field == 1 {
+                let sub = otp_bytes_range(payload, pos, pos + len.value);
+                let built = otp_migration_entry_uri(&sub);
+                match built {
+                    Ok(u) => { uris.push(u); },
+                    Err(e) => { return Err(e); },
+                }
+            }
+            pos += len.value;
+        } else if wire == 5 {
+            pos += 4;
+        } else if wire == 1 {
+            pos += 8;
+        } else {
+            return Err("E_OTP_URI: unsupported protobuf wire type " + int_to_str(wire));
+        }
+    }
+    return Ok(uris);
+}
+
+// The Aigis decodeOtpauthMigrationLink equivalent: otpauth-migration://offline?data=
+// (percent-encoded base64 protobuf) -> otpauth:// URIs. Unlike the Aigis helper,
+// a URI that is not a migration link is an explicit E_OTP_URI error rather than
+// an empty list, so a caller cannot mistake "wrong whole link" for "no entries".
+pub fn otp_migration_uris(uri: &Str) -> Result<List<Str>, Str> {
+    let prefix = "otpauth-migration://offline?data=";
+    if !str_starts_with(uri, prefix) {
+        return Err("E_OTP_URI: expected a URI starting with otpauth-migration://offline?data=");
+    }
+    let data = str_slice_units(uri, prefix.length(), uri.length());
+    let decoded_text = otp_percent_decode(&data);
+    let b64 = match decoded_text {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let payload = otp_base64_decode(&b64);
+    let bytes = match payload {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    return otp_migration_payload_uris(&bytes);
+}

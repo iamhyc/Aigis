@@ -1,0 +1,188 @@
+// components/dialogs.nami — the text/password/select dialogs the ETS app opened with
+// promptAction.openCustomDialog. In NAMI they are ordinary #[component] overlays: the page
+// keeps a state flag and renders the dialog on its Stack, the dialog closes through its
+// cancel/confirm callbacks (no custom-dialog host call, no promptAction).
+
+use core::*;
+use std::*;
+use arkui::*;
+use theme::*;
+
+#[component]
+pub struct OkCancelGroup {
+    prop ok_enabled: Bool = true,
+    prop cancel: fn() = || { },
+    prop confirm: fn() = || { },
+
+    fn view(self) -> View {
+        Row(gap: 10, padding: 8, width: pct(90)) {
+            Button(on_click: || { (self.cancel)(); }, padding: 8, width: pct(40), background: tone_surface()) {
+                Text(font_size: 16) { i18n!("app.string.button_text_cancel") };
+            };
+            Button(on_click: || { if self.ok_enabled { (self.confirm)(); } }, padding: 8, width: pct(60),
+                enabled: self.ok_enabled) {
+                Text(font_size: 16) { i18n!("app.string.button_text_ok") };
+            };
+        };
+    }
+}
+
+#[component]
+pub struct TextInputDialog {
+    prop title: Resource = __nami_text_resource(""),
+    prop placeholder: Resource = __nami_text_resource(""),
+    prop mut text: Str = "",
+    prop cancel: fn() = || { },
+    prop confirm: fn(Str) = |text: Str| { },
+
+    fn view(self) -> View {
+        Column(gap: 10, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+            Text(font_size: 20, font_weight: FontWeight::Medium, font_color: tone_primary()) { self.title };
+            TextArea(value: || self.text, placeholder: self.placeholder, width: pct(90),
+                on_change: |text: Str| { self.text = text; }) { };
+            OkCancelGroup(ok_enabled: self.text != "",
+                cancel: || { (self.cancel)(); }, confirm: || { (self.confirm)(self.text); }) { };
+        };
+    }
+}
+
+#[component]
+pub struct PasswordInputDialog {
+    prop title: Resource = __nami_text_resource(""),
+    prop usage: Resource = __nami_text_resource(""),
+    prop optional: Bool = false,
+    prop option_text: Resource = __nami_text_resource(""),
+    prop has_option: Bool = false,
+    prop mut password: Str = "",
+    prop mut checked: Bool = true,
+    prop cancel: fn() = || { },
+    prop confirm: fn(Str, Bool) = |password: Str, checked: Bool| { },
+
+    fn view(self) -> View {
+        Column(gap: 16, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+            Text(font_size: 20, font_weight: FontWeight::Medium) { self.title };
+            Text(font_size: 12, font_color: tone_secondary()) { self.usage };
+            TextInput(value: || self.password,
+                placeholder: if self.optional { i18n!("app.string.setting_setup_password_opt_placeholder") } else { i18n!("app.string.setting_setup_password_placeholder") },
+                on_change: |text: Str| { self.password = text; }, width: pct(100),
+                input_type: InputType::Password) { };
+            if self.has_option {
+                Checkbox(checked: self.checked, on_change: |on: Bool| { self.checked = on; }) { };
+                Text(font_size: 14) { self.option_text };
+            };
+            OkCancelGroup(ok_enabled: self.optional || self.password.length() >= 8,
+                cancel: || { (self.cancel)(); },
+                confirm: || { (self.confirm)(self.password, self.checked); }) { };
+        };
+    }
+}
+
+#[component]
+pub struct NewPasswordInputDialog {
+    prop title: Resource = __nami_text_resource(""),
+    prop warning: Resource = __nami_text_resource(""),
+    prop mut password: Str = "",
+    prop mut password_repeat: Str = "",
+    prop cancel: fn() = || { },
+    prop confirm: fn(Str) = |password: Str| { },
+
+    fn view(self) -> View {
+        Column(gap: 12, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+            Text(font_size: 20, font_weight: FontWeight::Medium) { self.title };
+            Text(font_size: 14, font_color: tone_warn()) { self.warning };
+            TextInput(value: || self.password,
+                placeholder: i18n!("app.string.setting_setup_password_placeholder"),
+                on_change: |text: Str| { self.password = text; }, width: pct(90),
+                input_type: InputType::NewPassword) { };
+            if self.password != "" && !self.check_strength() {
+                Text(font_size: 12, font_color: tone_warn()) { i18n!("app.string.setting_setup_password_security_hint") };
+            };
+            TextInput(value: || self.password_repeat,
+                placeholder: i18n!("app.string.setting_setup_password_re_placeholder"),
+                on_change: |text: Str| { self.password_repeat = text; }, width: pct(90),
+                input_type: InputType::Password) { };
+            if self.password != "" && self.password != self.password_repeat {
+                Text(font_size: 12, font_color: tone_warn()) { i18n!("app.string.setting_setup_password_not_match") };
+            };
+            OkCancelGroup(ok_enabled: self.password == self.password_repeat && self.check_strength(),
+                cancel: || { (self.cancel)(); }, confirm: || { (self.confirm)(self.password); }) { };
+        };
+    }
+
+    fn check_strength(self) -> Bool {
+        return self.password.length() >= 8 && self.password.length() <= 32;
+    }
+}
+
+#[component]
+pub struct ChangePasswordInputDialog {
+    prop title: Resource = __nami_text_resource(""),
+    prop warning: Resource = __nami_text_resource(""),
+    prop mut old_password: Str = "",
+    prop mut new_password: Str = "",
+    prop mut new_password_repeat: Str = "",
+    prop cancel: fn() = || { },
+    prop confirm: fn(Str, Str) = |old_password: Str, new_password: Str| { },
+
+    fn view(self) -> View {
+        Column(gap: 12, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+            Text(font_size: 20, font_weight: FontWeight::Medium) { self.title };
+            Text(font_size: 14, font_color: tone_warn()) { self.warning };
+            TextInput(value: || self.old_password,
+                placeholder: i18n!("app.string.setting_change_password_old_placeholder"),
+                on_change: |text: Str| { self.old_password = text; }, width: pct(90),
+                input_type: InputType::Password) { };
+            TextInput(value: || self.new_password,
+                placeholder: i18n!("app.string.setting_change_password_new_placeholder"),
+                on_change: |text: Str| { self.new_password = text; }, width: pct(90),
+                input_type: InputType::NewPassword) { };
+            if self.new_password != "" && !self.check_strength() {
+                Text(font_size: 12, font_color: tone_warn()) { i18n!("app.string.setting_setup_password_security_hint") };
+            } else if self.old_password != "" && self.old_password == self.new_password {
+                Text(font_size: 12, font_color: tone_warn()) { i18n!("app.string.setting_input_same_password") };
+            };
+            TextInput(value: || self.new_password_repeat,
+                placeholder: i18n!("app.string.setting_change_password_new_re_placeholder"),
+                on_change: |text: Str| { self.new_password_repeat = text; }, width: pct(90),
+                input_type: InputType::Password) { };
+            if self.new_password != "" && self.new_password != self.new_password_repeat {
+                Text(font_size: 12, font_color: tone_warn()) { i18n!("app.string.setting_setup_password_not_match") };
+            };
+            OkCancelGroup(
+                ok_enabled: self.old_password != self.new_password && self.new_password == self.new_password_repeat && self.check_strength(),
+                cancel: || { (self.cancel)(); },
+                confirm: || { (self.confirm)(self.old_password, self.new_password); }) { };
+        };
+    }
+
+    fn check_strength(self) -> Bool {
+        return self.new_password.length() >= 8 && self.new_password.length() <= 32;
+    }
+}
+
+#[component]
+pub struct CustomSelectDialog {
+    prop title: Resource = __nami_text_resource(""),
+    prop subtitle: Str = "",
+    prop entries: List<Str> = [],
+    prop descriptions: List<Resource> = [],
+    prop mut selected: Int = 0,
+    prop cancel: fn() = || { },
+    prop confirm: fn(Str) = |value: Str| { },
+
+    fn view(self) -> View {
+        Column(gap: 16, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+            Text(font_size: 20, font_weight: FontWeight::Medium) { self.title };
+            if self.subtitle != "" {
+                Text(font_size: 14, font_color: tone_secondary()) { self.subtitle };
+            };
+            Select(options: self.entries, selected: self.selected, width: pct(90),
+                on_select: |index: Int| { self.selected = index; }) { };
+            if self.selected >= 0 && self.selected < self.descriptions.length() {
+                Text(font_size: 12, font_color: tone_secondary()) { self.descriptions[self.selected] };
+            };
+            OkCancelGroup(ok_enabled: true, cancel: || { (self.cancel)(); },
+                confirm: || { (self.confirm)(self.entries[self.selected]); }) { };
+        };
+    }
+}

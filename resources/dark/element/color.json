@@ -1,0 +1,28 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#030200"
+    },
+    {
+      "name": "color_background",
+      "value": "#3E3D45"
+    },
+    {
+      "name": "color_hair",
+      "value": "#81601B"
+    },
+    {
+      "name": "color_ribbon",
+      "value": "#740C01"
+    },
+    {
+      "name": "color_face",
+      "value": "#030200"
+    },
+    {
+      "name": "color_face_back",
+      "value": "#FFEDE1"
+    }
+  ]
+}

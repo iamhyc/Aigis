@@ -1,0 +1,69 @@
+// consts.nami — Aigis's names and limits (rewrite of common/conts.ets).
+
+pub fn const_aigis_pref_name() -> Str { return "aigis-pref"; }
+pub fn const_aigis_pref_widget() -> Str { return "aigis-widget-pref"; }
+
+pub fn const_pref_key_items() -> Str { return "items"; }
+pub fn const_pref_key_secrets() -> Str { return "secrets"; }
+pub fn const_pref_key_settings() -> Str { return "settings"; }
+pub fn const_pref_master_key() -> Str { return "master-key"; }
+pub fn const_pref_dec_master_key() -> Str { return "dec-master-key"; }
+pub fn const_pref_password_challenge_time() -> Str { return "password-challenge-timestamp"; }
+pub fn const_pref_backup_prompt() -> Str { return "backup-prompt"; }
+pub fn const_pref_icon_packs() -> Str { return "icon-packs"; }
+
+pub fn const_one_day_ms() -> Int { return 86400000; }
+pub fn const_one_day_sec() -> Int { return 86400; }
+pub fn const_max_icon_pack_num() -> Int { return 5; }
+pub fn const_max_icon_pack_size() -> Int { return 5242880; }
+pub fn const_fake_otp_code() -> Str { return "******"; }
+
+pub fn const_atl1_max_reuse_duration() -> Int { return 5000; }
+pub fn const_atl3_max_reuse_duration() -> Int { return 5000; }
+pub fn const_atl1_auth_timeout() -> Int { return 90000; }
+pub fn const_atl3_auth_timeout() -> Int { return 90000; }
+
+pub fn const_official_website() -> Str { return "https://github.com/iamhyc/Aigis"; }
+pub fn const_feedback_website() -> Str { return "https://github.com/iamhyc/Aigis/issues/new"; }
+
+// The setting choice tables (the ETS SettingsPage selection maps): each entry is the
+// token stored in Settings and the label the page shows. Keep the order of the ETS maps.
+pub fn const_sort_orders() -> List<Str> {
+    return ["custom", "issuer_asc", "issuer_dsc", "account_asc", "account_dsc"];
+}
+
+pub fn const_dark_modes() -> List<Str> {
+    return ["default", "dark", "light"];
+}
+
+pub fn const_view_modes() -> List<Str> {
+    return ["compact", "normal", "large"];
+}
+
+pub fn const_app_languages() -> List<Str> {
+    return ["default", "zh-Hans", "en-Latn-US"];
+}
+
+pub fn const_digit_groups() -> List<Str> {
+    return ["2", "3", "4", "even", "none"];
+}
+
+pub fn const_show_account_names() -> List<Str> {
+    return ["always", "smart", "off"];
+}
+
+pub fn const_password_reminder_periods() -> List<Str> {
+    return ["never", "weekly", "biweekly", "monthly"];
+}
+
+pub fn const_auth_type_priorities() -> List<Str> {
+    return ["face", "touch", "pin"];
+}
+
+pub fn const_otp_types() -> List<Str> {
+    return ["TOTP", "HOTP", "STEAM"];
+}
+
+pub fn const_hash_algorithms() -> List<Str> {
+    return ["SHA1", "SHA256", "SHA512"];
+}

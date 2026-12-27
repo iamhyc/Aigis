@@ -1,0 +1,97 @@
+// pages/CardSwiperPage.nami — the widget-card swiper for one item (rewrite of
+// pages/CardSwiperPage.ets).
+//
+// Reached by push_route_page("pages/CardSwiperPage", keyAlias, CardSwiperPage {}) from the list's long press.
+// The ETS page swiped through the Aigis widget cards (StaticCardWidgetInfos /
+// ItemEntryWidgetInfos) and added one to the home screen through FormKit. This rewrite
+// renders the same cards from the item data; adding a card to the home screen
+// (formProvider + FormMenu) is part of the widget/FormKit work and is still open.
+
+use core::*;
+use std::*;
+use arkui::*;
+use consts::*;
+use model::{OtpItem};
+use vault::{AppState, vault_empty_state, vault_load, vault_item_index};
+use theme::*;
+use util::util_digit_group;
+
+#[page]
+pub struct CardSwiperPage {
+    state app: AppState = vault_empty_state(),
+    state key_alias: Str = "",
+    state card_index: Int = 0,
+
+    on page_show() {
+        self.key_alias = route_payload();
+        match vault_load() {
+            Ok(state) => { self.app = state; },
+            Err(_) => { },
+        }
+    }
+
+    fn view(self) -> View {
+        Column(gap: 8, padding: 8, width: pct(100), height: pct(100)) {
+            Row(gap: 10, padding: 12, width: pct(100), background: tone_background()) {
+                Button(on_click: || { back_route(); }, padding: 8, background: tone_transparent()) {
+                    Text(font_size: 22) { "‹" };
+                };
+                Text(font_size: 24, font_weight: FontWeight::Bold) { self.issuer() };
+            };
+            Swiper(index: self.card_index, loops: false, on_change: |index: Int| { self.card_index = index; }) {
+                for i in items_from(|| const_widget_card_count()) {
+                    Column(gap: 14, padding: 16, width: pct(100), align_items: Align::Center) {
+                        Text(font_size: 24, font_weight: FontWeight::Bold) { self.issuer() };
+                        Text(font_size: 16, font_color: tone_secondary()) { self.name() };
+                        Stack(padding: 16, width: pct(86), height: vp(210), background: tone_face(), border_radius: 14) {
+                            Column(gap: 8, padding: 8, width: pct(100), align_items: Align::Center) {
+                                Text(font_size: 14, font_color: tone_secondary()) { self.card_title(i) };
+                                Text(font_size: 32, font_weight: FontWeight::Bold, font_color: tone_primary()) {
+                                    self.card_code()
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            Text(font_size: 16, font_color: tone_secondary()) { i18n!("app.string.form_long_press_hint") };
+        };
+    }
+
+    fn issuer(self) -> Str {
+        let index = vault_item_index(&self.app, &self.key_alias);
+        if index < 0 {
+            return "";
+        }
+        return self.app.items[index].schema.issuer;
+    }
+
+    fn name(self) -> Str {
+        let index = vault_item_index(&self.app, &self.key_alias);
+        if index < 0 {
+            return "";
+        }
+        return self.app.items[index].schema.name;
+    }
+
+    fn card_title(self, index: Int) -> Resource {
+        if index == 0 {
+            return i18n!("app.string.ItemWidget_display_name");
+        }
+        return i18n!("app.string.AigisWidget_display_name");
+    }
+
+    fn card_code(self) -> Str {
+        let index = vault_item_index(&self.app, &self.key_alias);
+        if index < 0 {
+            return "";
+        }
+        return util_digit_group(&self.app.items[index].code.code, &self.app.settings.digit_group,
+            self.app.items[index].schema.digits);
+    }
+}
+
+// The ETS registry had StaticCardWidgetInfos plus the item-entry cards (2x2 / 2x4).
+pub fn const_widget_card_count() -> Int {
+    return 2;
+}

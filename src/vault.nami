@@ -1,0 +1,622 @@
+// vault.nami — the application state Aigis works on and the item operations that change it
+// (the behaviour of the ETS PreferencesManager, without its preferences handle: the page
+// loads the state with vault_load and saves it with vault_save).
+//
+// Every mutation is a plain function over AppState so a page can hold one state field and
+// call the operation it needs. The store is the preferences file: items, secrets, settings,
+// icon packs, the master-key pair and the password-challenge clock are the same keys the
+// ETS app used, and the JSON shapes are model.nami's.
+
+use core::*;
+use std::*;
+use model::{
+    CodeResponse, IconPackStore, MasterKey, OtpItem, SecretRecord,
+    icon_packs_from_json, icon_packs_to_json, master_key_from_json, master_key_to_json,
+    model_code_new, model_item_new, model_master_key, model_secret_new,
+    otp_items_from_json, otp_items_to_json, secrets_from_json, secrets_to_json,
+};
+use otp::{
+    OtpSchema, otp_generate, otp_parse_uri, otp_schema_default, otp_schema_public, otp_uri,
+};
+use settings::{Settings, settings_default, settings_from_json, settings_set_bool, settings_set_str,
+    settings_to_json};
+use storage::{storage_flush, storage_get, storage_put};
+use consts::*;
+use json::{json_parse, json_stringify};
+use util::{util_fuzzysearch, util_issuer_name, util_pad_number, util_parse_challenge_time_sec};
+use import_export::ie_random_uuid;
+use auth::{AtlAuthResult, auth_empty_result, auth_reveal_secret, auth_reveal_secret_text, auth_seal_secret};
+
+pub struct AppState {
+    pub items: List<OtpItem>,
+    pub secrets: List<SecretRecord>,
+    pub settings: Settings,
+    pub icon_packs: List<IconPackStore>,
+    pub master_key: MasterKey,
+    pub dec_master_key: MasterKey,
+    // Unix seconds; legacy 13-digit epoch-ms strings are migrated in vault_load.
+    pub password_challenge_time: Int,
+    pub backup_prompt: Bool,
+    pub master_key_available: Bool,
+    pub dec_key_required: Bool,
+    pub atl: AtlAuthResult,
+    pub atl1_available: Bool,
+    pub atl3_available: Bool,
+}
+
+pub fn vault_empty_state() -> AppState {
+    return AppState {
+        items: [],
+        secrets: [],
+        settings: settings_default(),
+        icon_packs: [],
+        master_key: model_master_key(),
+        dec_master_key: model_master_key(),
+        password_challenge_time: 0,
+        backup_prompt: false,
+        master_key_available: false,
+        dec_key_required: false,
+        atl: auth_empty_result(),
+        atl1_available: false,
+        atl3_available: false,
+    };
+}
+
+// ── loading / saving the preferences store ───────────────────────────────────────────────
+
+pub fn vault_load() -> Result<AppState, Str> {
+    let mut state = vault_empty_state();
+    match storage_get(const_pref_key_items()) {
+        Ok(Some(text)) => {
+            match json_parse(text) {
+                Ok(value) => {
+                    match otp_items_from_json(value) {
+                        Ok(items) => { state.items = items; },
+                        Err(e) => { return Err(e); },
+                    }
+                },
+                Err(e) => { return Err(e); },
+            }
+        },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_get(const_pref_key_secrets()) {
+        Ok(Some(text)) => {
+            match json_parse(text) {
+                Ok(value) => {
+                    match secrets_from_json(value) {
+                        Ok(secrets) => { state.secrets = secrets; },
+                        Err(e) => { return Err(e); },
+                    }
+                },
+                Err(e) => { return Err(e); },
+            }
+        },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_get(const_pref_master_key()) {
+        Ok(Some(text)) => {
+            match json_parse(text) {
+                Ok(value) => {
+                    match master_key_from_json(value) {
+                        Ok(key) => { state.master_key = key; },
+                        Err(e) => { return Err(e); },
+                    }
+                },
+                Err(e) => { return Err(e); },
+            }
+        },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_get(const_pref_dec_master_key()) {
+        Ok(Some(text)) => {
+            match json_parse(text) {
+                Ok(value) => {
+                    match master_key_from_json(value) {
+                        Ok(key) => { state.dec_master_key = key; },
+                        Err(e) => { return Err(e); },
+                    }
+                },
+                Err(e) => { return Err(e); },
+            }
+        },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_get(const_pref_key_settings()) {
+        Ok(Some(text)) => {
+            match json_parse(text) {
+                Ok(value) => { state.settings = settings_from_json(value); },
+                Err(_) => { },
+            }
+        },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_get(const_pref_icon_packs()) {
+        Ok(Some(text)) => {
+            match json_parse(text) {
+                Ok(value) => {
+                    match icon_packs_from_json(value) {
+                        Ok(packs) => { state.icon_packs = packs; },
+                        Err(e) => { return Err(e); },
+                    }
+                },
+                Err(e) => { return Err(e); },
+            }
+        },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_get(const_pref_password_challenge_time()) {
+        Ok(Some(text)) => {
+            match util_parse_challenge_time_sec(&text) {
+                Some(value) => { state.password_challenge_time = value; },
+                None => { },
+            }
+        },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_get(const_pref_backup_prompt()) {
+        Ok(Some(text)) => { state.backup_prompt = text == "true"; },
+        Ok(None) => { },
+        Err(e) => { return Err(e); },
+    }
+    state.master_key_available = state.master_key.key_alias != "";
+    state.dec_key_required = state.master_key_available
+        && (state.dec_master_key.key_alias == "" || state.master_key.version != "v2");
+    return Ok(state);
+}
+
+pub fn vault_save(state: &AppState) -> Result<(), Str> {
+    match storage_put(const_pref_key_items(), json_stringify(otp_items_to_json(&state.items))) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_put(const_pref_key_secrets(), json_stringify(secrets_to_json(&state.secrets))) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_put(const_pref_master_key(), json_stringify(master_key_to_json(&state.master_key))) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_put(const_pref_dec_master_key(), json_stringify(master_key_to_json(&state.dec_master_key))) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_put(const_pref_key_settings(), json_stringify(settings_to_json(&state.settings))) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_put(const_pref_icon_packs(), json_stringify(icon_packs_to_json(&state.icon_packs))) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    // Persisted as Unix seconds; a legacy epoch-ms value is rewritten as seconds here.
+    match storage_put(const_pref_password_challenge_time(), int_to_str(state.password_challenge_time)) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_put(const_pref_backup_prompt(), if state.backup_prompt { "true" } else { "false" }) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    match storage_flush() {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    }
+    return Ok(());
+}
+
+// ── item lookups ─────────────────────────────────────────────────────────────────────────
+
+pub fn vault_item_index(state: &AppState, key_alias: &Str) -> Int {
+    let mut i = 0;
+    while i < state.items.length() {
+        if state.items[i].key_alias == key_alias {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn vault_secret_index(state: &AppState, key_alias: &Str) -> Int {
+    let mut i = 0;
+    while i < state.secrets.length() {
+        if state.secrets[i].key_alias == key_alias {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn vault_item(state: &AppState, key_alias: &Str) -> Option<OtpItem> {
+    let index = vault_item_index(state, key_alias);
+    if index < 0 {
+        return None;
+    }
+    return Some(state.items[index]);
+}
+
+pub fn vault_secret(state: &AppState, key_alias: &Str) -> Option<SecretRecord> {
+    let index = vault_secret_index(state, key_alias);
+    if index < 0 {
+        return None;
+    }
+    return Some(state.secrets[index]);
+}
+
+// The ETS getExIssuerNames: every other item's issuer:name, used for the overwrite prompt.
+pub fn vault_ex_issuer_names(state: &AppState, except_key_alias: &Str) -> List<Str> {
+    let names: List<Str> = [];
+    let mut i = 0;
+    while i < state.items.length() {
+        let item = state.items[i];
+        if item.key_alias != except_key_alias {
+            names.push(util_issuer_name(&item.schema.issuer, &item.schema.name));
+        }
+        i += 1;
+    }
+    return names;
+}
+
+pub fn vault_find_by_issuer_name(state: &AppState, issuer: &Str, name: &Str) -> Option<OtpItem> {
+    let mut i = 0;
+    while i < state.items.length() {
+        let item = state.items[i];
+        if item.schema.issuer == issuer && item.schema.name == name {
+            return Some(item);
+        }
+        i += 1;
+    }
+    return None;
+}
+
+// ── secret sealing ──────────────────────────────────────────────────────────────────────
+
+// Seal one plaintext secret for storage under the current enc master key. Before the user
+// sets a master password the plaintext record is kept (ETS parity); once the key exists the
+// seal is mandatory and a HUKS error is returned without touching the app state.
+async fn vault_seal_plain(state: &AppState, key_alias: Str, plain: Str) -> Result<SecretRecord, Str> {
+    if plain == "" {
+        return Ok(model_secret_new(key_alias));
+    }
+    if state.master_key_available {
+        let mut sealed = match await auth_seal_secret(&state.master_key, "", &plain) {
+            Ok(v) => v,
+            Err(e) => { return Err(e); },
+        };
+        sealed.key_alias = key_alias;
+        return Ok(sealed);
+    }
+    let mut record = model_secret_new(key_alias);
+    record.secret = plain;
+    return Ok(record);
+}
+
+// Re-encrypt every secret under a new master key for a password change. All records are
+// opened with the old dec key first (order and key_alias preserved); any failure returns
+// Err before a new ciphertext is produced. Non-empty records are sealed with the new enc
+// key, empty records stay empty plaintext records.
+pub async fn vault_rekey_secrets(secrets: &List<SecretRecord>, old_dec: &MasterKey,
+        auth_level: &Str, auth_token: &Bytes, new_enc: &MasterKey) -> Result<List<SecretRecord>, Str> {
+    let plains: List<Str> = [];
+    let mut i = 0;
+    while i < secrets.length() {
+        let record = secrets[i];
+        let plain = match await auth_reveal_secret_text(old_dec, auth_level, auth_token, &record) {
+            Ok(v) => v,
+            Err(e) => { return Err(e); },
+        };
+        plains.push(plain);
+        i += 1;
+    }
+    let out: List<SecretRecord> = [];
+    i = 0;
+    while i < secrets.length() {
+        let key_alias = secrets[i].key_alias;
+        let plain = plains[i];
+        if plain != "" {
+            let mut sealed = match await auth_seal_secret(new_enc, "", &plain) {
+                Ok(v) => v,
+                Err(e) => { return Err(e); },
+            };
+            sealed.key_alias = key_alias;
+            out.push(sealed);
+        } else {
+            out.push(model_secret_new(&key_alias));
+        }
+        i += 1;
+    }
+    return Ok(out);
+}
+
+// ── ordering (the ETS OTPList.sortedItems) ───────────────────────────────────────────────
+
+fn vault_item_less(a: &OtpItem, b: &OtpItem, order: &Str) -> Bool {
+    if order == "issuer_asc" {
+        return a.schema.issuer < b.schema.issuer;
+    }
+    if order == "issuer_dsc" {
+        return a.schema.issuer > b.schema.issuer;
+    }
+    if order == "account_asc" {
+        return a.schema.name < b.schema.name;
+    }
+    if order == "account_dsc" {
+        return a.schema.name > b.schema.name;
+    }
+    return false;
+}
+
+// Insertion sort (List has no sort builtin): the favourites stay in front, the rest are
+// ordered by the setting; "custom" keeps the stored order.
+pub fn vault_sorted_items(state: &AppState) -> List<OtpItem> {
+    let favorites: List<OtpItem> = [];
+    let normals: List<OtpItem> = [];
+    let mut i = 0;
+    while i < state.items.length() {
+        let item = state.items[i];
+        if item.favorite {
+            favorites.push(item);
+        } else {
+            normals.push(item);
+        }
+        i += 1;
+    }
+    let order = state.settings.item_sort_order;
+    if order != "custom" {
+        let mut j = 1;
+        while j < normals.length() {
+            let current = normals[j];
+            let mut k = j;
+            while k > 0 && vault_item_less(&current, &normals[k - 1], &order) {
+                normals[k] = normals[k - 1];
+                k -= 1;
+            }
+            normals[k] = current;
+            j += 1;
+        }
+    }
+    let out: List<OtpItem> = [];
+    i = 0;
+    while i < favorites.length() {
+        out.push(favorites[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < normals.length() {
+        out.push(normals[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// The ETS fuzzy filter: match the query against the keyAlias (and, as the ETS also did,
+// the visible issuer/name let the user find an item by what they see).
+pub fn vault_filter_items(items: &List<OtpItem>, filter_text: &Str) -> List<OtpItem> {
+    let trimmed = str_trim(filter_text);
+    let text = str_to_lower_ascii(&trimmed);
+    let out: List<OtpItem> = [];
+    if text == "" {
+        return items;
+    }
+    let mut i = 0;
+    while i < items.length() {
+        let item = items[i];
+        let visible = str_to_lower_ascii(&item.schema.issuer) + " " + str_to_lower_ascii(&item.schema.name);
+        let key_lower = str_to_lower_ascii(&item.key_alias);
+        if util_fuzzysearch(&text, &visible) || util_fuzzysearch(&text, &key_lower) {
+            out.push(item);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn vault_has_duplicate_issuer(state: &AppState, item: &OtpItem) -> Bool {
+    let mut i = 0;
+    while i < state.items.length() {
+        let other = state.items[i];
+        if other.schema.issuer == item.schema.issuer && other.schema.name != item.schema.name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ── mutations ────────────────────────────────────────────────────────────────────────────
+
+pub fn vault_remove_item(state: &mut AppState, key_alias: &Str) {
+    let item_index = vault_item_index(state, key_alias);
+    if item_index >= 0 {
+        state.items.remove(item_index);
+    }
+    let secret_index = vault_secret_index(state, key_alias);
+    if secret_index >= 0 {
+        state.secrets.remove(secret_index);
+    }
+}
+
+pub fn vault_toggle_favorite(state: &mut AppState, key_alias: &Str) {
+    let index = vault_item_index(state, key_alias);
+    if index >= 0 {
+        state.items[index].favorite = !state.items[index].favorite;
+    }
+}
+
+// Move the item at start_index before the item at insert_index (the ETS arrayRearrange).
+pub fn vault_move_item(state: &mut AppState, start_index: Int, insert_index: Int) {
+    if start_index < 0 || insert_index < 0 || start_index >= state.items.length() || insert_index >= state.items.length() {
+        return;
+    }
+    if start_index == insert_index {
+        return;
+    }
+    let moved = state.items.remove(start_index);
+    if insert_index > start_index {
+        state.items.insert(insert_index - 1, moved);
+    } else {
+        state.items.insert(insert_index, moved);
+    }
+}
+
+pub fn vault_touch_item(state: &mut AppState, key_alias: &Str, now_ms: Int) {
+    let index = vault_item_index(state, key_alias);
+    if index >= 0 {
+        state.items[index].last_used_timestamp = now_ms;
+        state.items[index].schema.counter = state.items[index].schema.counter + 1;
+    }
+}
+
+// Upsert one item from an otpauth URI: the ETS updatePreferenceItem / appendPreferenceItem.
+// A matching key_alias updates; a colliding issuer:name is renamed with the _NNNN suffix.
+// The secret is sealed before any state is changed: a HUKS failure returns Err and leaves
+// the item and its old secret untouched (fail-closed, never a plaintext downgrade).
+pub async fn vault_add_uri(state: &mut AppState, uri: &Str, key_alias: Str) -> Result<Str, Str> {
+    let schema = match otp_parse_uri(uri) {
+        Ok(value) => value,
+        Err(e) => { return Err(e); },
+    };
+    let secret = schema.secret;
+    if key_alias != "" {
+        let index = vault_item_index(state, &key_alias);
+        if index >= 0 {
+            let public_schema = otp_schema_public(&schema);
+            if secret != "" {
+                let sealed = match await vault_seal_plain(state, key_alias, secret) {
+                    Ok(v) => v,
+                    Err(e) => { return Err(e); },
+                };
+                let si = vault_secret_index(state, &key_alias);
+                if si >= 0 {
+                    state.secrets[si] = sealed;
+                } else {
+                    state.secrets.push(sealed);
+                }
+            }
+            state.items[index].schema = public_schema;
+            state.items[index].code = model_code_new();
+            return Ok(key_alias);
+        }
+    }
+    // A new item: its keyAlias is a fresh UUID; a name collision gets the ETS suffix.
+    let fresh = ie_random_uuid();
+    let mut schema = schema;
+    match vault_find_by_issuer_name(state, &schema.issuer, &schema.name) {
+        Some(_) => { schema.name = schema.name + "_" + util_pad_number(state.items.length(), 4); },
+        None => { },
+    }
+    let public_schema = otp_schema_public(&schema);
+    let record = match await vault_seal_plain(state, fresh, secret) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let item = model_item_new(&fresh, public_schema);
+    state.items.push(item);
+    state.secrets.push(record);
+    return Ok(fresh);
+}
+
+// Imported items (aigis/aegis backups): append, renaming a colliding issuer:name and
+// skipping a keyAlias that already exists. Answers the number added. Plaintext secrets are
+// sealed under the current master key into a staging list first; any seal failure returns
+// Err with the state untouched, so no partial import and no plaintext downgrade is written.
+pub async fn vault_import_items(state: &mut AppState, items: &List<OtpItem>, secrets: &List<SecretRecord>) -> Result<Int, Str> {
+    let staged_items: List<OtpItem> = [];
+    let staged_secrets: List<SecretRecord> = [];
+    let mut i = 0;
+    while i < items.length() {
+        let mut item = items[i];
+        let incoming = if i < secrets.length() { secrets[i] } else { model_secret_new(&item.key_alias) };
+        if vault_item_index(state, &item.key_alias) >= 0 {
+            i += 1;
+            continue;
+        }
+        match vault_find_by_issuer_name(state, &item.schema.issuer, &item.schema.name) {
+            Some(_) => { item.schema.name = item.schema.name + "_" + util_pad_number(i, 4); },
+            None => { },
+        }
+        let record = if incoming.encrypted || incoming.secret == "" {
+            let mut kept = incoming;
+            kept.key_alias = item.key_alias;
+            kept
+        } else {
+            let key_alias = item.key_alias;
+            let plain = incoming.secret;
+            match await vault_seal_plain(state, key_alias, plain) {
+                Ok(v) => v,
+                Err(e) => { return Err(e); },
+            }
+        };
+        staged_items.push(item);
+        staged_secrets.push(record);
+        i += 1;
+    }
+    let mut added = 0;
+    i = 0;
+    while i < staged_items.length() {
+        state.items.push(staged_items[i]);
+        state.secrets.push(staged_secrets[i]);
+        added += 1;
+        i += 1;
+    }
+    return Ok(added);
+}
+
+// ── code request (the ETS requestCodeUpdate) ─────────────────────────────────────────────
+
+pub async fn vault_request_code(state: &mut AppState, key_alias: &Str, include_next: Bool, now_ms: Int) -> Result<CodeResponse, Str> {
+    let item_index = vault_item_index(state, key_alias);
+    if item_index < 0 {
+        return Err("E_VAULT: no such item " + key_alias);
+    }
+    let secret_index = vault_secret_index(state, key_alias);
+    if secret_index < 0 {
+        return Err("E_VAULT: no secret for " + key_alias);
+    }
+    let item = state.items[item_index];
+    let record = state.secrets[secret_index];
+    let raw = match await auth_reveal_secret(&state.dec_master_key, &state.atl.auth_level, &state.atl.auth_token, &record) {
+        Ok(value) => value,
+        Err(e) => { return Err(e); },
+    };
+    if raw.length() == 0 {
+        state.items[item_index].code = model_code_new();
+        return Ok(model_code_new());
+    }
+    let now_unix = int_div(now_ms, 1000);
+    let code = match otp_generate(&item.schema, &raw, now_unix, false) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let next = if include_next {
+        match otp_generate(&item.schema, &raw, now_unix, true) {
+            Ok(v) => v,
+            Err(_) => "",
+        }
+    } else {
+        ""
+    };
+    let response = CodeResponse { timestamp: now_ms, code: code, next: next };
+    state.items[item_index].code = response;
+    return Ok(response);
+}
+
+// ── settings ─────────────────────────────────────────────────────────────────────────────
+
+pub fn vault_set_setting(mut state: &mut AppState, key: &Str, value: &Str) {
+    settings_set_str(&mut state.settings, key, value);
+}
+
+pub fn vault_set_setting_bool(mut state: &mut AppState, key: &Str, value: Bool) {
+    settings_set_bool(&mut state.settings, key, value);
+}

@@ -1,0 +1,17 @@
+// main.nami — the Aigis application entry (the ETS EntryAbility + module.json5 route list).
+//
+// Q215g: the application is a #[app(start = ...)] STRUCT (nami/prelude/app_shell.nami). The
+// decorated struct becomes __NamiAppEntry, anchors ability::UIAbility, gets AppLifecycle and
+// an onWindowStageCreate entry that mounts the start page. theme() picks the light palette
+// the ETS app shipped; the start page is the attribute value, not a method.
+
+use core::*;
+use std::*;
+use nami::app::Theme;
+
+#[app(start = "pages/Index")]
+pub struct Aigis {
+    fn theme(&self) -> Theme {
+        return Theme::Light;
+    }
+}

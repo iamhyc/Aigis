@@ -1,0 +1,46 @@
+// pages/QrCodePage.nami — the QR side of the share-URI holder (rewrite of the QrCodePage
+// the ETS pushed on its internal Navigation stack from ItemEditPage).
+//
+// Reached by push_route_page("pages/QrCodePage", uri, QrCodePage {}); the payload is the otpauth URI to show.
+// The page renders the URI as a QR code with the issuer and account name as captions.
+
+use core::*;
+use std::*;
+use arkui::*;
+use theme::*;
+use otp::otp_parse_uri;
+
+#[page]
+pub struct QrCodePage {
+    state uri: Str = "",
+    state issuer: Str = "",
+    state name: Str = "",
+
+    on page_show() {
+        self.uri = route_payload();
+        match otp_parse_uri(&self.uri) {
+            Ok(schema) => {
+                self.issuer = schema.issuer;
+                self.name = schema.name;
+            },
+            Err(_) => { },
+        }
+    }
+
+    fn view(self) -> View {
+        Column(gap: 16, padding: 16, width: pct(100), height: pct(100), align_items: Align::Center) {
+            Row(gap: 10, padding: 12, width: pct(100), background: tone_background()) {
+                Button(on_click: || { back_route(); }, padding: 8, background: tone_transparent()) {
+                    Text(font_size: 22) { "‹" };
+                };
+                Text(font_size: 24, font_weight: FontWeight::Bold) { i18n!("app.string.edit_share_title") };
+            };
+            QRCode(value: self.uri) { };
+            Text(font_size: 20, font_weight: FontWeight::Medium, font_color: tone_primary()) { self.issuer };
+            Text(font_size: 16, font_color: tone_secondary()) { self.name };
+            Scroll() {
+                Text(font_size: 12, font_color: tone_tertiary(), word_break: WordBreak::BreakAll) { self.uri };
+            };
+        };
+    }
+}

@@ -1,0 +1,465 @@
+// A1X2 — Aigis 导入导出数据面：文件 / 编码 / picker+zlib 参数面走 sdk_gen 的 K2 kit 绑定。
+//
+// 位置：Aigis 应用资产（work/migrate-align/Aigis/nami/src），不是 NAMI 语言层：不进
+// nami/prelude、不进 nami/std（GRILL Q9 / Q85）。
+//
+// SDK 面（全部来自由 sdk_gen 从真 SDK @26.0.0.23 生成的声明，emit.async=omit）：
+//   * CoreFileKit::fileIo — createStreamSync / Stream.readSync / Stream.writeSync_bytes /
+//     Stream.writeSync_str / Stream.closeSync / readTextSync / accessSync /
+//     mkdirSync / renameSync / unlinkSync / rmdirSync
+//     （statSync / copyFileSync 被 sdk_gen 拒：SG_UNSETTLED_CONSTRUCT，未生成；
+//       ie_is_dir / ie_dir_ensure / ie_copy_file 无调用者，随之删去）
+//     (Stream 不暴露 fd；openSync 返回的 File 的字段不在 sdk_gen 面里，所以读写一律走
+//      createStreamSync：模式串 r/w 照 SDK 文档，且不需要 OpenMode 常量)
+//   * ArkTS::util — TextEncoder / TextDecoder（static create）、generateRandomUUID
+//     （base64 走本文件纯 NAMI 实现：util base64 构造器经 eval 被 ArkTS 拒）
+//   * CoreFileKit::picker — DocumentSelectMode_* / DocumentPickerMode_* / MergeTypeMode_*
+//   * BasicServicesKit::zlib — CompressLevel_* / CompressStrategy_* / MemLevel_* /
+//     ParallelStrategy_* / PathSeparatorStrategy_*
+//
+// 边界（K2 现状，见 A1X2 报告 §4）：
+//   * picker 的 DocumentViewPicker.select/save 与 zlib.decompressFile 只有 Promise 形态；
+//     checked 编译器仍拒 extern async（E5329/E5388，M167 未落），emit.async=omit 把它们
+//     记 SG_ASYNC_PENDING 丢掉了 —— 本模块只绑定它们的 enum 面，异步调用归 host/Promise
+//     桥。本模块不伪造一个假的同步解压/选择。
+//   * File/Stat 的字段（fd、size…）没有 sdk_gen 行（host object 字段无 emission row），
+//     所以没有 stat(...).size，也没有 fd。体积上限用“有界读取读满 limit+1 即 TOO_LARGE”
+//     实现：见 ie_read_bytes_limited / ie_read_text_limited。
+//   * JSON 解析/序列化不在四个 kit 里（@ohos.util.json 只有 Object 动态面，NAMI 静态类型
+//     没有 Object）。本模块不夹带 JSON；备份文本的 JSON 面由应用层另行处理。
+//
+// 错误契约：Result<T, Str>，Err 文本形如 "E_IE_<CODE>: <detail>"；SDK 抛出的 detail 原样
+// 接在后面。未知/越界参数先拒绝，再碰 SDK；不写静默兜底。
+use core::*;
+use CoreFileKit::fileIo::{
+    accessSync, createStreamSync, mkdirSync, readTextSync,
+    renameSync, rmdirSync, unlinkSync, AccessModeType_EXIST,
+    ReadTextOptions,
+};
+use ArkTS::util::{TextDecoder, TextEncoder, generateRandomUUID};
+use CoreFileKit::picker::{
+    DocumentPickerMode_DEFAULT, DocumentSelectMode_FILE, DocumentSelectMode_FOLDER,
+    DocumentSelectMode_MIXED, MergeTypeMode_DEFAULT,
+};
+use BasicServicesKit::zlib::{
+    CompressLevel_COMPRESS_LEVEL_BEST_COMPRESSION, CompressLevel_COMPRESS_LEVEL_BEST_SPEED,
+    CompressLevel_COMPRESS_LEVEL_DEFAULT_COMPRESSION, CompressLevel_COMPRESS_LEVEL_NO_COMPRESSION,
+    CompressStrategy_COMPRESS_STRATEGY_DEFAULT_STRATEGY, MemLevel_MEM_LEVEL_DEFAULT,
+    ParallelStrategy_PARALLEL_STRATEGY_SEQUENTIAL,
+    PathSeparatorStrategy_PATH_SEPARATOR_STRATEGY_DEFAULT,
+};
+
+fn ie_error(code: &Str, detail: &Str) -> Str {
+    return "E_IE_" + code + ": " + detail;
+}
+
+// A checked SDK call that throws answers Result<T, BusinessError> (M167); the app
+// error text keeps the host code and message. The structured error is flattened to
+// text so every entry point of this module has the same Result<_, Str> face.
+fn ie_sdk_error(code: &Str, err: BusinessError) -> Str {
+    return ie_error(code, "[" + int_to_str(err.code) + "] " + err.message);
+}
+
+// ── fileIo: text and bytes ──────────────────────────────────────────────────
+
+// The whole file as text (readTextSync(path, None)). The SDK decodes UTF-8.
+pub fn ie_read_text(path: &Str) -> Result<Str, Str> {
+    match readTextSync(path, None) {
+        Ok(text) => { return Ok(text); },
+        Err(detail) => { return Err(ie_sdk_error("READ", detail)); },
+    }
+}
+
+// Bounded text read: read at most max_chars + 1 UTF-16 units; a longer result is
+// TOO_LARGE. ReadTextOptions.length is the SDK's own read window, so an oversized
+// file is never materialised whole (the Aigis 1 MiB backup / pack.json guard).
+pub fn ie_read_text_limited(path: &Str, max_chars: Int) -> Result<Str, Str> {
+    if max_chars < 0 {
+        return Err(ie_error("LIMIT", "max_chars must be non-negative"));
+    }
+    let options = ReadTextOptions { encoding: None, offset: None, length: Some(max_chars + 1) };
+    match readTextSync(path, Some(options)) {
+        Ok(text) => {
+            if text.length() > max_chars {
+                return Err(ie_error("TOO_LARGE",
+                    "text exceeds " + int_to_str(max_chars) + " characters"));
+            }
+            return Ok(text);
+        },
+        Err(detail) => { return Err(ie_sdk_error("READ", detail)); },
+    }
+}
+
+// Write text through a Stream: createStreamSync(path, "w") truncates or creates the
+// file (SDK mode string), writeSync_str writes it, closeSync ends the transaction.
+pub fn ie_write_text(path: &Str, text: &Str) -> Result<Int, Str> {
+    let opened = createStreamSync(path, "w");
+    let stream = match opened {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("OPEN", detail)); },
+    };
+    let written = stream.writeSync_str(text, None);
+    let closed = stream.closeSync();
+    let count = match written {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("WRITE", detail)); },
+    };
+    match closed {
+        Ok(_) => { },
+        Err(detail) => { return Err(ie_sdk_error("CLOSE", detail)); },
+    }
+    return Ok(count);
+}
+
+// Write bytes through a Stream (the binary counterpart of ie_write_text).
+pub fn ie_write_bytes(path: &Str, data: &Bytes) -> Result<Int, Str> {
+    let opened = createStreamSync(path, "w");
+    let stream = match opened {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("OPEN", detail)); },
+    };
+    let written = stream.writeSync_bytes(data, None);
+    let closed = stream.closeSync();
+    let count = match written {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("WRITE", detail)); },
+    };
+    match closed {
+        Ok(_) => { },
+        Err(detail) => { return Err(ie_sdk_error("CLOSE", detail)); },
+    }
+    return Ok(count);
+}
+
+fn ie_zero_bytes(count: Int) -> Bytes {
+    let mut zeros: List<Int> = [];
+    let mut i = 0;
+    while i < count {
+        zeros.push(0);
+        i += 1;
+    }
+    return Bytes::from_list(zeros);
+}
+
+// Read at most limit bytes from path with Stream.readSync into a limit-byte buffer.
+// A zero limit is refused instead of reading nothing (an empty file reads Ok(empty)).
+pub fn ie_read_bytes(path: &Str, limit: Int) -> Result<Bytes, Str> {
+    if limit <= 0 {
+        return Err(ie_error("LIMIT", "limit must be positive"));
+    }
+    let opened = createStreamSync(path, "r");
+    let stream = match opened {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("OPEN", detail)); },
+    };
+    let buffer = ie_zero_bytes(limit);
+    let read_result = stream.readSync(buffer, None);
+    let closed = stream.closeSync();
+    let count = match read_result {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("READ", detail)); },
+    };
+    match closed {
+        Ok(_) => { },
+        Err(detail) => { return Err(ie_sdk_error("CLOSE", detail)); },
+    }
+    if count < 0 || count > buffer.length() {
+        return Err(ie_error("READ", "the SDK reported an out-of-range byte count"));
+    }
+    if count == buffer.length() {
+        return Ok(buffer);
+    }
+    return Ok(buffer.slice(0, count));
+}
+
+// Bounded binary read: read at most max_bytes + 1 bytes; a full max_bytes + 1 means
+// the file does not fit (TOO_LARGE). This replaces stat(fd).size, whose field has no
+// sdk_gen row: the guard is a read ceiling, never a post-hoc truncation.
+pub fn ie_read_bytes_limited(path: &Str, max_bytes: Int) -> Result<Bytes, Str> {
+    if max_bytes < 0 {
+        return Err(ie_error("LIMIT", "max_bytes must be non-negative"));
+    }
+    let data = match ie_read_bytes(path, max_bytes + 1) {
+        Ok(value) => value,
+        Err(detail) => { return Err(detail); },
+    };
+    if data.length() > max_bytes {
+        return Err(ie_error("TOO_LARGE",
+            "file exceeds " + int_to_str(max_bytes) + " bytes"));
+    }
+    return Ok(data);
+}
+
+// ── fileIo: path / directory operations (icon-pack install, cleanup) ─────────
+
+// accessSync(path, AccessModeType_EXIST) — true when the path exists, false on any
+// refusal (the SDK throws 13900002 for a missing path; existence is a predicate here).
+pub fn ie_exists(path: &Str) -> Bool {
+    match accessSync(path, Some(AccessModeType_EXIST)) {
+        Ok(value) => { return value; },
+        Err(_) => { return false; },
+    }
+}
+
+pub fn ie_mkdir(path: &Str) -> Result<Bool, Str> {
+    match mkdirSync(path) {
+        Ok(_) => { return Ok(true); },
+        Err(detail) => { return Err(ie_sdk_error("MKDIR", detail)); },
+    }
+}
+
+pub fn ie_rename(old_path: &Str, new_path: &Str) -> Result<Bool, Str> {
+    match renameSync(old_path, new_path) {
+        Ok(_) => { return Ok(true); },
+        Err(detail) => { return Err(ie_sdk_error("RENAME", detail)); },
+    }
+}
+
+pub fn ie_remove_file(path: &Str) -> Result<Bool, Str> {
+    match unlinkSync(path) {
+        Ok(_) => { return Ok(true); },
+        Err(detail) => { return Err(ie_sdk_error("UNLINK", detail)); },
+    }
+}
+
+pub fn ie_remove_dir(path: &Str) -> Result<Bool, Str> {
+    match rmdirSync(path) {
+        Ok(_) => { return Ok(true); },
+        Err(detail) => { return Err(ie_sdk_error("RMDIR", detail)); },
+    }
+}
+
+// ── ArkTS::util: UTF-8; pure-NAMI base64 (no SDK base64 constructor) ──────────
+
+pub fn ie_utf8_encode(text: &Str) -> Result<Bytes, Str> {
+    let created = TextEncoder::create(None);
+    let encoder = match created {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("UTF8", detail)); },
+    };
+    match encoder.encode(Some(text)) {
+        Ok(data) => { return Ok(data); },
+        Err(detail) => { return Err(ie_sdk_error("UTF8", detail)); },
+    }
+}
+
+pub fn ie_utf8_decode(data: &Bytes) -> Result<Str, Str> {
+    let created = TextDecoder::create(None, None);
+    let decoder = match created {
+        Ok(value) => value,
+        Err(detail) => { return Err(ie_sdk_error("UTF8", detail)); },
+    };
+    match decoder.decodeToString(data, None) {
+        Ok(text) => { return Ok(text); },
+        Err(detail) => { return Err(ie_sdk_error("UTF8", detail)); },
+    }
+}
+
+// RFC 4648 standard base64 in pure NAMI. The SDK util base64 helper constructor is
+// reached through the adapter's new Function()/eval wrapper, which ArkTS refuses on
+// device (E_IE_B64 "Not support eval"); base64 therefore stays off the SDK surface.
+// No SDK base64 constructor or encode/decode call is emitted.
+fn ie_b64_char(value: Int) -> Str {
+    if value < 26 {
+        return Str::from_char_code(65 + value);
+    }
+    if value < 52 {
+        return Str::from_char_code(97 + value - 26);
+    }
+    if value < 62 {
+        return Str::from_char_code(48 + value - 52);
+    }
+    if value == 62 {
+        return "+";
+    }
+    return "/";
+}
+
+fn ie_b64_value(unit: Int) -> Int {
+    if unit >= 65 && unit <= 90 {
+        return unit - 65;
+    }
+    if unit >= 97 && unit <= 122 {
+        return unit - 97 + 26;
+    }
+    if unit >= 48 && unit <= 57 {
+        return unit - 48 + 52;
+    }
+    if unit == 43 {
+        return 62;
+    }
+    if unit == 47 {
+        return 63;
+    }
+    return -1;
+}
+
+pub fn ie_base64_encode(data: &Bytes) -> Result<Str, Str> {
+    let n = data.length();
+    let mut out = "";
+    let mut i = 0;
+    while i + 3 <= n {
+        let b0 = data[i] & 255;
+        let b1 = data[i + 1] & 255;
+        let b2 = data[i + 2] & 255;
+        out = out + ie_b64_char(b0 >> 2) + ie_b64_char(((b0 & 3) << 4) | (b1 >> 4))
+            + ie_b64_char(((b1 & 15) << 2) | (b2 >> 6)) + ie_b64_char(b2 & 63);
+        i += 3;
+    }
+    let rem = n - i;
+    if rem == 1 {
+        let b0 = data[i] & 255;
+        out = out + ie_b64_char(b0 >> 2) + ie_b64_char((b0 & 3) << 4) + "==";
+    } else if rem == 2 {
+        let b0 = data[i] & 255;
+        let b1 = data[i + 1] & 255;
+        out = out + ie_b64_char(b0 >> 2) + ie_b64_char(((b0 & 3) << 4) | (b1 >> 4))
+            + ie_b64_char((b1 & 15) << 2) + "=";
+    }
+    return Ok(out);
+}
+
+// Strict decode: the length must be a multiple of four; '=' padding is accepted only
+// in the final group (one or two characters); every other code unit must be in the
+// RFC 4648 alphabet; and the unused trailing bits must be zero. Any violation is an
+// E_IE_B64 Err, never a panic or a skipped character. "" decodes to zero bytes.
+pub fn ie_base64_decode(text: &Str) -> Result<Bytes, Str> {
+    let n = text.length();
+    if n % 4 != 0 {
+        return Err(ie_error("B64", "invalid base64 length " + int_to_str(n)));
+    }
+    let out: List<Int> = [];
+    let mut i = 0;
+    while i < n {
+        let is_last = i + 4 == n;
+        let c0 = str_code_unit_at(text, i);
+        let c1 = str_code_unit_at(text, i + 1);
+        let c2 = str_code_unit_at(text, i + 2);
+        let c3 = str_code_unit_at(text, i + 3);
+        let v0 = ie_b64_value(c0);
+        let v1 = ie_b64_value(c1);
+        if v0 < 0 {
+            return Err(ie_error("B64", "invalid base64 character at index " + int_to_str(i)));
+        }
+        if v1 < 0 {
+            return Err(ie_error("B64", "invalid base64 character at index " + int_to_str(i + 1)));
+        }
+        let mut pad = 0;
+        let mut v2 = 0;
+        let mut v3 = 0;
+        if c2 == 61 {
+            if !is_last {
+                return Err(ie_error("B64",
+                    "padding before the final group at index " + int_to_str(i + 2)));
+            }
+            if c3 != 61 {
+                return Err(ie_error("B64",
+                    "'=' at index " + int_to_str(i + 2) + " must be followed by '='"));
+            }
+            pad = 2;
+        } else {
+            v2 = ie_b64_value(c2);
+            if v2 < 0 {
+                return Err(ie_error("B64",
+                    "invalid base64 character at index " + int_to_str(i + 2)));
+            }
+            if c3 == 61 {
+                if !is_last {
+                    return Err(ie_error("B64",
+                        "padding before the final group at index " + int_to_str(i + 3)));
+                }
+                pad = 1;
+            } else {
+                v3 = ie_b64_value(c3);
+                if v3 < 0 {
+                    return Err(ie_error("B64",
+                        "invalid base64 character at index " + int_to_str(i + 3)));
+                }
+            }
+        }
+        if pad == 2 {
+            if (v1 & 15) != 0 {
+                return Err(ie_error("B64",
+                    "non-zero padding bits in the final group at index " + int_to_str(i)));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if pad == 1 {
+            if (v2 & 3) != 0 {
+                return Err(ie_error("B64",
+                    "non-zero padding bits in the final group at index " + int_to_str(i)));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push(((v1 & 15) << 4) | (v2 >> 2));
+        } else {
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push(((v1 & 15) << 4) | (v2 >> 2));
+            out.push(((v2 & 3) << 6) | v3);
+        }
+        i += 4;
+    }
+    return Ok(Bytes::from_list(out));
+}
+
+// util.generateRandomUUID() — the app's key-alias / icon-pack id source.
+pub fn ie_random_uuid() -> Str {
+    return generateRandomUUID(None);
+}
+
+// ── picker / zlib: the enum face of the two async-only kits ───────────────────
+//
+// What the checked kit surface exposes for these two kits is their constants (the
+// Promise calls are SG_ASYNC_PENDING with emit.async=omit). These descriptors carry
+// the SDK values the import/export UI hands to the host picker / zlib request; the
+// numbers are never copied into the app source — they come from the generated kit.
+
+pub struct IePickerChoices {
+    pub document_select_mode: Int,
+    pub document_picker_mode: Int,
+    pub merge_type_mode: Int,
+}
+
+pub fn ie_picker_choices() -> IePickerChoices {
+    return IePickerChoices {
+        document_select_mode: DocumentSelectMode_FILE,
+        document_picker_mode: DocumentPickerMode_DEFAULT,
+        merge_type_mode: MergeTypeMode_DEFAULT,
+    };
+}
+
+pub fn ie_picker_select_mode_folder() -> Int {
+    return DocumentSelectMode_FOLDER;
+}
+
+pub fn ie_picker_select_mode_mixed() -> Int {
+    return DocumentSelectMode_MIXED;
+}
+
+pub struct IeArchiveOptions {
+    pub level: Int,
+    pub strategy: Int,
+    pub mem_level: Int,
+    pub parallel: Int,
+    pub path_separator: Int,
+}
+
+pub fn ie_archive_options_default() -> IeArchiveOptions {
+    return IeArchiveOptions {
+        level: CompressLevel_COMPRESS_LEVEL_DEFAULT_COMPRESSION,
+        strategy: CompressStrategy_COMPRESS_STRATEGY_DEFAULT_STRATEGY,
+        mem_level: MemLevel_MEM_LEVEL_DEFAULT,
+        parallel: ParallelStrategy_PARALLEL_STRATEGY_SEQUENTIAL,
+        path_separator: PathSeparatorStrategy_PATH_SEPARATOR_STRATEGY_DEFAULT,
+    };
+}
+
+pub fn ie_archive_level_stored() -> Int {
+    return CompressLevel_COMPRESS_LEVEL_NO_COMPRESSION;
+}
+
+pub fn ie_archive_level_fastest() -> Int {
+    return CompressLevel_COMPRESS_LEVEL_BEST_SPEED;
+}
+
+pub fn ie_archive_level_best() -> Int {
+    return CompressLevel_COMPRESS_LEVEL_BEST_COMPRESSION;
+}

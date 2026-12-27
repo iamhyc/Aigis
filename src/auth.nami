@@ -1,0 +1,385 @@
+// auth.nami — the password, ATL (user-auth) and HUKS layer of Aigis.
+//
+// This is the ETS authUtils.ets + huksUtils.ets behaviour on the NAMI side: the master key
+// is derived with PBKDF2|SHA256 through the SDK cryptoFramework (crypto.nami), imported into
+// HUKS by alias, and every secret is AES-GCM sealed/opened by a HUKS session keyed by that
+// alias (the plaintext never leaves HUKS in the clear).
+//
+// The HUKS call names used here are the SDK's own (UniversalKeystoreKit::huks): the
+// Promise-returning functions are async (M167/M173), so this module's I/O entries are async
+// and the caller awaits them. The interface list in the report names the exact HUKS rows
+// and the HuksOptions/HuksParam shape this needs from sdk_gen.
+
+use core::*;
+use std::*;
+use crypto::{
+    AesGcmMaterial, crypto_bytes_equal, crypto_bytes_to_text, crypto_random_aad32, crypto_random_nonce12,
+    crypto_random_salt24, crypto_text_to_bytes, crypto_pbkdf2_sha256,
+};
+use huks_params::{
+    huks_aes_gcm_decrypt_params, huks_aes_gcm_encrypt_params,
+    huks_auth_atl1_params, huks_auth_atl3_params, huks_key_alias_params,
+    huks_aes_gcm_material_params, huks_ae_tag_param, huks_storage_in_huks_params,
+};
+use otp::otp_secret_bytes;
+use model::{MasterKey, Pbkdf2Material, SecretRecord, model_master_key};
+use consts::*;
+use UniversalKeystoreKit::huks::{
+    deleteKeyItem, finishSession, generateKeyItem, getKeyItemProperties, hasKeyItem,
+    importKeyItem, initSession, updateSession,
+    HuksOptions, HuksParam, HuksReturnResult, HuksSessionHandle,
+};
+use UserAuthenticationKit::userAuth::{
+    getAvailableStatus, AuthTrustLevel_ATL1, AuthTrustLevel_ATL3,
+    UserAuthType_FACE, UserAuthType_FINGERPRINT, UserAuthType_PIN,
+};
+
+pub struct AtlAuthResult {
+    pub auth_level: Str,
+    pub auth_token: Bytes,
+    pub timestamp: Int,
+}
+
+pub fn auth_empty_result() -> AtlAuthResult {
+    return AtlAuthResult { auth_level: "ATL1", auth_token: Bytes::from_list([]), timestamp: 0 };
+}
+
+// How long an ATL result stays valid (the ETS validateAtlAuth): 90 s for both levels.
+pub fn auth_validate(atl: &AtlAuthResult, now_ms: Int) -> Bool {
+    let timeout = if atl.auth_level == "ATL1" { const_atl1_auth_timeout() } else { const_atl3_auth_timeout() };
+    if now_ms < atl.timestamp {
+        return false;
+    }
+    return now_ms - atl.timestamp < timeout;
+}
+
+// The ETS checkAuthEnvironment: PIN at ATL1 is the floor; FACE/FINGERPRINT at ATL4/ATL3
+// raises the available level. getAvailableStatus throws when the class is not enrolled.
+pub fn auth_level_available(auth_type: Int, trust_level: Int) -> Bool {
+    match getAvailableStatus(auth_type, trust_level) {
+        Ok(_) => { return true; },
+        Err(_) => { return false; },
+    }
+}
+
+pub fn auth_atl1_available() -> Bool {
+    return auth_level_available(UserAuthType_PIN, AuthTrustLevel_ATL1);
+}
+
+pub fn auth_atl3_available() -> Bool {
+    return auth_level_available(UserAuthType_FACE, AuthTrustLevel_ATL3)
+        || auth_level_available(UserAuthType_FINGERPRINT, AuthTrustLevel_ATL3);
+}
+
+// The ETS genUserAuthType: ATL1 accepts face/fingerprint/pin in priority order; ATL3 only
+// face/fingerprint. "pin" priority on ATL1 drops the face entry.
+pub fn auth_types_for(level: &Str, priority: &Str) -> List<Int> {
+    let types: List<Int> = [];
+    if level == "ATL1" {
+        if priority == "face" {
+            types.push(UserAuthType_FACE);
+        }
+        types.push(UserAuthType_FINGERPRINT);
+        types.push(UserAuthType_PIN);
+    } else if level == "ATL3" {
+        if priority == "face" {
+            types.push(UserAuthType_FACE);
+        }
+        types.push(UserAuthType_FINGERPRINT);
+    }
+    return types;
+}
+
+// The ETS acquireAtlAuth. The SDK's userAuth face is callback-shaped (on('result')), which
+// sdk_gen refuses (M173); the prelude seam this awaits is the Task-shaped wrapper on
+// AuthParam: auth_user_acquire(challenge, auth_types, trust_level, reuse_ms). The interface
+// list names it: the callback API must be wrapped by the platform (host) side, not by the
+// app (never expose the raw callback here).
+pub async fn auth_acquire(level: Str, priority: Str) -> Result<AtlAuthResult, Str> {
+    let challenge = crypto_random_salt24();
+    let types = auth_types_for(&level, &priority);
+    let trust = if level == "ATL3" { AuthTrustLevel_ATL3 } else { AuthTrustLevel_ATL1 };
+    let reuse = if level == "ATL3" { const_atl3_max_reuse_duration() } else { const_atl1_max_reuse_duration() };
+    let auth_title = "Aigis";
+    let token = await auth_user_acquire(&challenge, &types, trust, reuse, &auth_title);
+    match token {
+        Ok(value) => {
+            return Ok(AtlAuthResult { auth_level: level, auth_token: value, timestamp: now_ms() });
+        },
+        Err(e) => { return Err("E_AUTH: " + e); },
+    }
+}
+
+// ── HUKS options ────────────────────────────────────────────────────────────────────────────
+
+// One HUKS option record: the properties (tag/value pairs) and the payload bytes.
+// The app-side HuksParam (huks_params.nami) is the Aigis parameter model; sdk_gen's
+// HuksParam carries the byte/number/bool union, so the conversion is total and explicit.
+fn auth_options(params: &List<HuksParam>, data: &Bytes) -> HuksOptions {
+    return HuksOptions { properties: Some(params), inData: Some(data) };
+}
+
+// The ETS HUKSAgent.withKeyAlias: HUKS_TAG_IS_KEY_ALIAS = true + HUKS_TAG_KEY_ALIAS = alias.
+fn auth_with_alias(params: &List<HuksParam>, key_alias: &Str) -> List<HuksParam> {
+    let alias_bytes = crypto_text_to_bytes(key_alias);
+    return auth_merge(params, huks_key_alias_params(&alias_bytes));
+}
+
+fn auth_with_material(params: &List<HuksParam>, material: &AesGcmMaterial) -> List<HuksParam> {
+    return auth_merge(params, huks_aes_gcm_material_params(&material.aad, &material.nonce));
+}
+
+// ── master key (v2: PBKDF2|SHA256 -> import into HUKS) ─────────────────────────────────────
+//
+// generateMasterKeyInHUKSV2: derive a 32-byte key from the password and the stored salt
+// through SDK PBKDF2 (600000 iterations by default), then import it under the key alias
+// with the purpose (ENCRYPT for the enc master key, DECRYPT for the dec one).
+pub async fn auth_generate_master_key_v2(key_alias: Str, password: Str, purpose: Str,
+        auth_level: Str, secret: Option<Pbkdf2Material>) -> Result<MasterKey, Str> {
+    let mut material = match secret {
+        Some(v) => v,
+        None => { return Err("E_AUTH: a v2 master key needs its PBKDF2 material"); },
+    };
+    if material.salt == "" {
+        let salt24 = crypto_random_salt24();
+        material.salt = crypto_bytes_to_text(&salt24);
+        material.iteration = 600000;
+    }
+    let salt_bytes = crypto_text_to_bytes(&material.salt);
+    let derived = crypto_pbkdf2_sha256(&password, &salt_bytes,
+        material.iteration, 32);
+    let mut params = if purpose == "DECRYPT" {
+        huks_aes_gcm_decrypt_params()
+    } else {
+        huks_aes_gcm_encrypt_params()
+    };
+    if auth_level == "ATL1" {
+        params = auth_merge(params, huks_auth_atl1_params());
+    } else if auth_level == "ATL3" {
+        params = auth_merge(params, huks_auth_atl3_params());
+    }
+    let options = auth_options(&params, &derived);
+    match await importKeyItem(&key_alias, &options) {
+        Ok(_) => { },
+        Err(e) => { return Err("E_AUTH: importKeyItem failed: " + e.message); },
+    }
+    return Ok(MasterKey {
+        version: "v2",
+        key_alias: key_alias,
+        secret: material,
+        params: Pbkdf2Material { salt: "", iteration: 0 },
+    });
+}
+
+fn auth_merge(a: List<HuksParam>, b: List<HuksParam>) -> List<HuksParam> {
+    let mut out = a;
+    let mut i = 0;
+    while i < b.length() {
+        out.push(b[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// validatePassword: derive a temporary key from the password, encrypt a fixed material with
+// both the real and the temporary alias and compare the ciphertexts (the ETS trick: HUKS
+// does not expose a password check itself).
+pub async fn auth_validate_password(enc: &MasterKey, password: Str, now_ms_value: Int) -> Result<Bool, Str> {
+    let tmp_alias = "tmp-key";
+    let tmp = match await auth_generate_master_key_v2(tmp_alias, password, "ENCRYPT", "", Some(enc.secret)) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let material = AesGcmMaterial {
+        aad: crypto_random_aad32(),
+        nonce: crypto_random_nonce12(),
+    };
+    let aigis_bytes = crypto_text_to_bytes("aigis");
+    let real_cipher = match await auth_encrypt_with_alias(&enc.key_alias, &material, &aigis_bytes, "") {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let tmp_cipher = match await auth_encrypt_with_alias(&tmp.key_alias, &material, &aigis_bytes, "") {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    await auth_delete_key(tmp_alias, "DECRYPT");
+    return Ok(crypto_bytes_equal(&real_cipher, &tmp_cipher));
+}
+
+// ── AES-GCM through a HUKS session ─────────────────────────────────────────────────────────
+
+// applyAesGcmEncryption: initSession(alias, params) -> (challenge -> user auth token) ->
+// finishSession(handle, same options, authToken) -> outData.
+pub async fn auth_encrypt_with_alias(key_alias: &Str, material: &AesGcmMaterial,
+        data: &Bytes, auth_level: &Str) -> Result<Bytes, Str> {
+    if key_alias == "" {
+        return Err("E_AUTH: key alias is empty");
+    }
+    let mut params = huks_aes_gcm_encrypt_params();
+    params = auth_with_material(params, material);
+    if auth_level == "ATL1" {
+        params = auth_merge(params, huks_auth_atl1_params());
+    } else if auth_level == "ATL3" {
+        params = auth_merge(params, huks_auth_atl3_params());
+    }
+    let empty_bytes = Bytes::from_list([]);
+    let options = auth_options(&params, &empty_bytes);
+    let session = match await initSession(&key_alias, &options) {
+        Ok(v) => v,
+        Err(e) => { return Err("E_AUTH: initSession failed: " + e.message); },
+    };
+    let mut token = Bytes::from_list([]);
+    if auth_level != "" {
+        match session.challenge {
+            Some(_) => {
+                match await auth_acquire(auth_level, "face") {
+                    Ok(v) => { token = v.auth_token; },
+                    Err(e) => { return Err(e); },
+                }
+            },
+            None => { },
+        }
+    }
+    let payload_options = auth_options(&params, data);
+    match await finishSession(session.handle, &payload_options, Some(&token)) {
+        Ok(result) => {
+            match result.outData {
+                Some(value) => { return Ok(value); },
+                None => { return Err("E_AUTH: finishSession answered no outData"); },
+            }
+        },
+        Err(e) => { return Err("E_AUTH: finishSession failed: " + e.message); },
+    }
+}
+
+// applyAesGcmDecryption: the last 16 bytes of the ciphertext are the AE tag; the rest is
+// the payload; the HUKS finishSession returns the plaintext.
+pub async fn auth_decrypt_with_alias(key_alias: &Str, material: &AesGcmMaterial,
+        cipher: &Bytes, auth_level: &Str, token: &Bytes) -> Result<Bytes, Str> {
+    if key_alias == "" {
+        return Err("E_AUTH: key alias is empty");
+    }
+    let n = cipher.length();
+    if n < 16 {
+        return Err("E_AUTH: ciphertext shorter than the 16-byte GCM tag");
+    }
+    let data = cipher_slice(cipher, 0, n - 16);
+    let tag = cipher_slice(cipher, n - 16, n);
+    let mut params = huks_aes_gcm_decrypt_params();
+    params = auth_with_material(params, material);
+    params = auth_merge(params, huks_ae_tag_param(&tag));
+    if auth_level == "ATL1" {
+        params = auth_merge(params, huks_auth_atl1_params());
+    } else if auth_level == "ATL3" {
+        params = auth_merge(params, huks_auth_atl3_params());
+    }
+    let options = auth_options(&params, &data);
+    let session = match await initSession(&key_alias, &options) {
+        Ok(v) => v,
+        Err(e) => { return Err("E_AUTH: initSession failed: " + e.message); },
+    };
+    match await finishSession(session.handle, &options, Some(&token)) {
+        Ok(result) => {
+            match result.outData {
+                Some(value) => { return Ok(value); },
+                None => { return Err("E_AUTH: finishSession answered no outData"); },
+            }
+        },
+        Err(e) => { return Err("E_AUTH: finishSession failed: " + e.message); },
+    }
+}
+
+pub async fn auth_delete_key(key_alias: &Str, purpose: &Str) -> Bool {
+    let mut params = huks_storage_in_huks_params();
+    if purpose == "DECRYPT" {
+        params = huks_aes_gcm_decrypt_params();
+    } else {
+        params = huks_aes_gcm_encrypt_params();
+    }
+    let empty_bytes = Bytes::from_list([]);
+    let options = auth_options(&params, &empty_bytes);
+    match await deleteKeyItem(&key_alias, &options) {
+        Ok(_) => { return true; },
+        Err(_) => { return false; },
+    }
+}
+
+fn auth_level_to_str(level: &Str) -> Str {
+    return level;
+}
+
+fn cipher_slice(data: &Bytes, from: Int, to: Int) -> Bytes {
+    let out: List<Int> = [];
+    let mut i = from;
+    while i < to {
+        out.push(data.get(i) + 0);
+        i += 1;
+    }
+    return Bytes::from_list(out);
+}
+
+// ── the secret reveal used by vault_request_code ─────────────────────────────────────────
+
+// Open a SecretRecord with the dec master key and answer its stored plaintext text. A
+// plaintext record is returned as-is; an encrypted one needs a dec master key and its
+// AAD/nonce, and every failure (missing key, bad material, AE tag) is an Err.
+pub async fn auth_reveal_secret_text(dec_master_key: &MasterKey, auth_level: &Str,
+        auth_token: &Bytes, record: &SecretRecord) -> Result<Str, Str> {
+    if !record.encrypted {
+        return Ok(record.secret);
+    }
+    if dec_master_key.key_alias == "" {
+        return Err("E_AUTH: dec master key is not available");
+    }
+    if record.aad == "" || record.nonce == "" {
+        return Err("E_AUTH: encrypted secret is missing its AAD or nonce");
+    }
+    let material = AesGcmMaterial {
+        aad: crypto_text_to_bytes(&record.aad),
+        nonce: crypto_text_to_bytes(&record.nonce),
+    };
+    let cipher = crypto_text_to_bytes(&record.secret);
+    let plain = match await auth_decrypt_with_alias(&dec_master_key.key_alias, &material, &cipher,
+            auth_level, auth_token) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    return Ok(crypto_bytes_to_text(&plain));
+}
+
+// Reveal a SecretRecord's raw OTP secret bytes (base32-decoded) for code generation.
+pub async fn auth_reveal_secret(dec_master_key: &MasterKey, auth_level: &Str,
+        auth_token: &Bytes, record: &SecretRecord) -> Result<Bytes, Str> {
+    let text = match await auth_reveal_secret_text(dec_master_key, auth_level, auth_token, record) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    return otp_secret_bytes(&text);
+}
+
+// Seal a plaintext secret with the enc master key: generate a material, encrypt, and
+// answer the ETS SecretRecord pair (secret text + material).
+pub async fn auth_seal_secret(master_key: &MasterKey, auth_level: &Str, plain: &Str) -> Result<SecretRecord, Str> {
+    if master_key.key_alias == "" {
+        return Err("E_AUTH: enc master key is not available");
+    }
+    let material = AesGcmMaterial {
+        aad: crypto_random_aad32(),
+        nonce: crypto_random_nonce12(),
+    };
+    let plain_bytes = crypto_text_to_bytes(plain);
+    let sealed = match await auth_encrypt_with_alias(&master_key.key_alias, &material,
+            &plain_bytes, auth_level) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let record = SecretRecord {
+        key_alias: "",
+        secret: crypto_bytes_to_text(&sealed),
+        encrypted: true,
+        aad: crypto_bytes_to_text(&material.aad),
+        nonce: crypto_bytes_to_text(&material.nonce),
+    };
+    return Ok(record);
+}

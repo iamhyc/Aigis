@@ -1,0 +1,448 @@
+{
+  "string": [
+    {
+      "name": "settings_page_title",
+      "value": "SETTINGS"
+    },
+
+    {
+      "name": "section_title_general",
+      "value": "General"
+    },
+    {
+      "name": "setting_enable_manual_input_title",
+      "value": "Enable More Add Methods"
+    },
+    {
+      "name": "setting_enable_manual_input_desc",
+      "value": "When enabled, the icon in the lower right corner of the main page will change to a \"+\", providing more token adding methods."
+    },
+    {
+      "name": "setting_enable_double_click_copy_title",
+      "value": "Enable Click-to-copy the Token"
+    },
+    {
+      "name": "setting_enable_double_click_copy_desc",
+      "value": "When enabled, clicking on a displayed token will copy it to the clipboard."
+    },
+    {
+      "name": "setting_enable_add_token_no_confirmation",
+      "value": "Add Tokens without Confirmation"
+    },
+    {
+      "name": "setting_enable_add_token_no_confirmation_desc",
+      "value": "When adding a token on the main page, the edit page no longer pops up to confirm saving."
+    },
+    {
+      "name": "setting_preview_next_token_title",
+      "value": "Preview Next Token"
+    },
+    {
+      "name": "setting_preview_next_token_desc",
+      "value": "For time-based tokens, the next token is also displayed when the remaining time is less than 5 seconds."
+    },
+
+    {
+      "name": "section_title_outlook",
+      "value": "Outlook"
+    },
+    {
+      "name": "setting_dark_mode_title",
+      "value": "Dark Mode"
+    },
+    {
+      "name": "setting_dark_mode_follow_system",
+      "value": "Follow System"
+    },
+    {
+      "name": "setting_dark_mode_always_dark",
+      "value": "Always Dark"
+    },
+    {
+      "name": "setting_dark_mode_always_light",
+      "value": "Always Light Mode"
+    },
+    {
+      "name": "setting_view_mode_title",
+      "value": "View Mode"
+    },
+    {
+      "name": "setting_view_mode_compact",
+      "value": "Compact"
+    },
+    {
+      "name": "setting_view_mode_normal",
+      "value": "Normal"
+    },
+    {
+      "name": "setting_view_mode_large",
+      "value": "Large"
+    },
+    {
+      "name": "setting_language",
+      "value": "Language"
+    },
+    {
+      "name": "setting_language_system_default",
+      "value": "System Default"
+    },
+    {
+      "name": "setting_digit_group_title",
+      "value": "Code Digit Grouping"
+    },
+    {
+      "name": "setting_digit_group_option_2",
+      "value": "Groups of 2"
+    },
+    {
+      "name": "setting_digit_group_option_3",
+      "value": "Groups of 3"
+    },
+    {
+      "name": "setting_digit_group_option_4",
+      "value": "Groups of 4"
+    },
+    {
+      "name": "setting_digit_group_option_even",
+      "value": "Halves"
+    },
+    {
+      "name": "setting_digit_group_option_none",
+      "value": "No grouping"
+    },
+    {
+      "name": "setting_show_account_name",
+      "value": "Show Account Name"
+    },
+    {
+      "name": "setting_show_account_name_option_always",
+      "value": "Always Show"
+    },
+    {
+      "name": "setting_show_account_name_option_smart",
+      "value": "Only Necessary"
+    },
+    {
+      "name": "setting_show_account_name_option_off",
+      "value": "Hide"
+    },
+
+    {
+      "name": "section_title_icons",
+      "value": "Icons"
+    },
+    {
+      "name": "setting_show_issuer_icons",
+      "value": "Show Issuer Icons"
+    },
+    {
+      "name": "setting_icon_pack_title",
+      "value": "Icon Pack"
+    },
+    {
+      "name": "setting_icon_pack_desc",
+      "value": "Manage and import Aegis format icon packs"
+    },
+    {
+      "name": "setting_icon_pack_preview",
+      "value": "%d Installed"
+    },
+    {
+      "name": "setting_icon_pack_num_icons",
+      "value": "%d Icons"
+    },
+    {
+      "name": "setting_icon_pack_add_text_try",
+      "value": " Try "
+    },
+    {
+      "name": "setting_icon_pack_add_text_or",
+      "value": " or "
+    },
+    {
+      "name": "setting_icon_pack_add_text_dot",
+      "value": " ."
+    },
+    {
+      "name": "setting_icon_pack_add_text_hint",
+      "value": "1. Choose one of the hyperlinks above to download the icon pack.\n2. Click the button below and install the downloaded archive (*.zip file)."
+    },
+    {
+      "name": "setting_icon_pack_add_button",
+      "value": "Install Icon Pack"
+    },
+    {
+      "name": "setting_icon_pack_fail_common",
+      "value": "Install Failed: Invalid Icon Pack File."
+    },
+    {
+      "name": "setting_icon_pack_fail_file_too_large",
+      "value": "Install Failed: Archive File Should be Smaller than 5MB."
+    },
+    {
+      "name": "setting_icon_pack_fail_already_exists",
+      "value": "Install Failed: Icon Pack Already Exists."
+    },
+    {
+      "name": "setting_icon_pack_success",
+      "value": "Install Success"
+    },
+    {
+      "name": "setting_icon_pack_applied",
+      "value": "The icon pack has been applied."
+    },
+    {
+      "name": "setting_icon_pack_changed",
+      "value": "The icon pack has been changed."
+    },
+    {
+      "name": "setting_icon_pack_delete_title",
+      "value": "⚠ Remove Icon Pack"
+    },
+    {
+      "name": "setting_icon_pack_delete_hint",
+      "value": "Are you sure you want to remove this icon pack? Entries that use icons from this pack will be affected."
+    },
+
+    {
+      "name": "section_title_security",
+      "value": "Security"
+    },
+    {
+      "name": "setting_enable_biometric_unlock",
+      "value": "Enable Biometric Unlock"
+    },
+    {
+      "name": "setting_biometric_unlock_hint",
+      "value": "Used to restrict application access only."
+    },
+    {
+      "name": "setting_auth_priority",
+      "value": "Biometric prioritization"
+    },
+    {
+      "name": "setting_auth_priority_face_first",
+      "value": "Face ID First"
+    },
+    {
+      "name": "setting_auth_priority_touch_first",
+      "value": "Touch ID First"
+    },
+    {
+      "name": "setting_auth_priority_pin_only",
+      "value": "PIN Only"
+    },
+    {
+      "name": "setting_enable_biometric_auth",
+      "value": "Enhance Biometric Authentication"
+    },
+    {
+      "name": "setting_biometric_auth_hint",
+      "value": "Access tokens require higher security level (ATL3) authentication."
+    },
+    {
+      "name": "setting_setup_password",
+      "value": "Setup Master Password"
+    },
+    {
+      "name": "setting_enter_master_password",
+      "value": "Enter Master Password"
+    },
+    {
+      "name": "setting_password_confirmed",
+      "value": "Confirmed"
+    },
+    {
+      "name": "setting_setup_password_hint",
+      "value": "Used to encrypt token secrets and export data."
+    },
+    {
+      "name": "setting_setup_password_title",
+      "value": "Enter Password"
+    },
+    {
+      "name": "setting_change_password_title",
+      "value": "Change Password"
+    },
+    {
+      "name": "setting_setup_password_warning",
+      "value": "WARNING: The master password cannot be recovered in any way. The exported data cannot be decrypted if you forget the password."
+    },
+    {
+      "name": "setting_setup_password_placeholder",
+      "value": "Password"
+    },
+    {
+      "name": "setting_setup_password_opt_placeholder",
+      "value": "Password (Optional)"
+    },
+    {
+      "name": "setting_setup_password_re_placeholder",
+      "value": "Confirm password"
+    },
+    {
+      "name": "setting_change_password_old_placeholder",
+      "value": "Old Password"
+    },
+    {
+      "name": "setting_change_password_new_placeholder",
+      "value": "New Password"
+    },
+    {
+      "name": "setting_change_password_new_re_placeholder",
+      "value": "Confirm New Password"
+    },
+    {
+      "name": "setting_setup_password_security_hint",
+      "value": "Password must be 8-32 characters long."
+    },
+    {
+      "name": "setting_setup_password_not_match",
+      "value": "Passwords do not match."
+    },
+    {
+      "name": "setting_input_same_password",
+      "value": "Cannot be the same as old password."
+    },
+    {
+      "name": "setting_input_wrong_password",
+      "value": "Wrong Password"
+    },
+    {
+      "name": "setting_password_changed",
+      "value": "Password has been changed"
+    },
+    {
+      "name": "setting_password_reminder_title",
+      "value": "Password Reminder Period"
+    },
+    {
+      "name": "setting_password_reminder_desc",
+      "value": "You will be prompted to enter your password at regular intervals to prevent you from forgetting it."
+    },
+    {
+      "name": "setting_password_reminder_period_never",
+      "value": "Never"
+    },
+    {
+      "name": "setting_password_reminder_period_weekly",
+      "value": "Weekly"
+    },
+    {
+      "name": "setting_password_reminder_period_biweekly",
+      "value": "Biweekly"
+    },
+    {
+      "name": "setting_password_reminder_period_monthly",
+      "value": "Monthly"
+    },
+    {
+      "name": "setting_password_reminder_period_quarterly",
+      "value": "Quarterly"
+    },
+    {
+      "name": "setting_enable_screen_security_title",
+      "value": "Screen Security"
+    },
+    {
+      "name": "setting_enable_screen_security_desc",
+      "value": "Block screenshots and other attempts to capture the screen within the app."
+    },
+
+    {
+      "name": "section_title_import_export",
+      "value": "Import & Export"
+    },
+    {
+      "name": "setting_enable_backup_reminder_title",
+      "value": "Backup Reminder"
+    },
+    {
+      "name": "setting_enable_backup_reminder_desc",
+      "value": "Show a reminder to backup your vault in case you haven't backed up your latest changes."
+    },
+    {
+      "name": "setting_import_from_file",
+      "value": "Import from File"
+    },
+    {
+      "name": "setting_export_to_file",
+      "value": "Export to File"
+    },
+    {
+      "name": "setting_setup_master_key_hint",
+      "value": "Please setup the master key first."
+    },
+    {
+      "name": "setting_import_file_title",
+      "value": "Import File Format"
+    },
+    {
+      "name": "setting_import_enter_password_title",
+      "value": "Enter Import Password"
+    },
+    {
+      "name": "setting_import_enter_password_option_as_master_key",
+      "value": "Also set this as the master password"
+    },
+    {
+      "name": "setting_import_message_success",
+      "value": "%d entries successfully imported"
+    },
+    {
+      "name": "setting_import_message_bypass_items",
+      "value": "The following existing entries have been skipped:\n%s"
+    },
+    {
+      "name": "setting_import_message_failed_decryption",
+      "value": "Failed to decrypt the file."
+    },
+    {
+      "name": "setting_export_file_title",
+      "value": "Export File Format"
+    },
+    {
+      "name": "setting_export_message_success",
+      "value": "Exported to \"%s\""
+    },
+    {
+      "name": "setting_export_message_failed",
+      "value": "Export failed."
+    },
+
+    {
+      "name": "section_title_about",
+      "value": "About"
+    },
+    {
+      "name": "setting_about_version",
+      "value": "Version Information"
+    },
+    {
+      "name": "setting_about_information",
+      "value": "Version: v%s\nLicense: AGPL-3.0\nICP Number: %s"
+    },
+    {
+      "name": "setting_official_website",
+      "value": "Official Website"
+    },
+    {
+      "name": "setting_feedback",
+      "value": "Feedback"
+    },
+
+    {
+      "name": "prompt_website_copied",
+      "value": "Website copied, please paste into your browser to open."
+    },
+    {
+      "name": "prompt_icp_number_copied",
+      "value": "ICP Number Copied"
+    },
+
+    {
+      "name": "string_text_repo",
+      "value": "%s Repo"
+    }
+  ]
+}

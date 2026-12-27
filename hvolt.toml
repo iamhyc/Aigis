@@ -1,0 +1,20 @@
+# Aigis/nami/hvolt.toml — single-module Aigis package (per the 2026-12-23 ruling).
+#
+# Single module/package layout: [app] and [module] in the root hvolt.toml, src/ is the
+# source root with src/main.nami as the default entry, resources/ is the module resource
+# tree sibling to src/, and the NAMI configuration is the [nami] section (no nami.toml).
+#
+# Fields that hvolt owns (bundle name, sdk_path) are the ETS AppScope/module identity.
+
+[app]
+bundle = "com.example.arkuinode"
+name = "aigis"
+version = "0.2.5"
+vendor = "example"
+
+[module]
+name = "entry"
+device_types = ["phone", "tablet"]
+
+[nami]
+prelude = "arkui"

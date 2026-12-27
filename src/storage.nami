@@ -1,0 +1,80 @@
+// storage.nami — the one door to the persisted preferences file.
+//
+// Two stores, the ETS ones: aigis-pref (items/secrets/settings/master keys/icon packs) and
+// aigis-widget-pref (formId -> keyAlias). The real face is ArkData::preferences, reached
+// through the prelude's context-bound seam (arkui::pref_*): the ability mount captures the
+// UIAbilityContext once (__nami_bind_ability_ctx -> __nami_bind_sdk_context) and the
+// application never names a context.
+//
+// Every operation returns Result: an absent key is Ok(None), a stored empty string is
+// Ok(Some("")), and any SDK failure is Err (code + message), recorded in the error log
+// exposed by storage_last_error(). vault_load/vault_save pass the Err up untouched.
+
+use core::*;
+use std::*;
+use arkui::{pref_get_str, pref_put_str, pref_flush, pref_remove_str};
+use consts::{const_aigis_pref_name, const_aigis_pref_widget};
+
+const __nami_storage_errors: List<Str> = [];
+
+fn storage_fail(code: &Str, detail: &Str) -> Str {
+    let msg = code + ": " + detail;
+    __nami_storage_errors.push(msg);
+    return msg;
+}
+
+pub fn storage_last_error() -> Option<Str> {
+    let n = __nami_storage_errors.length();
+    if n == 0 {
+        return None;
+    }
+    return Some(__nami_storage_errors[n - 1]);
+}
+
+pub fn storage_get(key: &Str) -> Result<Option<Str>, Str> {
+    match pref_get_str(const_aigis_pref_name(), key) {
+        Ok(value) => { return Ok(value); },
+        Err(e) => { return Err(storage_fail("E_STORAGE_GET", e)); },
+    }
+}
+
+pub fn storage_put(key: &Str, value: &Str) -> Result<(), Str> {
+    match pref_put_str(const_aigis_pref_name(), key, value) {
+        Ok(_) => { return Ok(()); },
+        Err(e) => { return Err(storage_fail("E_STORAGE_PUT", e)); },
+    }
+}
+
+pub fn storage_flush() -> Result<(), Str> {
+    match pref_flush(const_aigis_pref_name()) {
+        Ok(_) => { return Ok(()); },
+        Err(e) => { return Err(storage_fail("E_STORAGE_FLUSH", e)); },
+    }
+}
+
+// The widget store answers the alias text, or "" when the form has no alias yet.
+pub fn storage_widget_get(form_id: &Str) -> Result<Str, Str> {
+    match pref_get_str(const_aigis_pref_widget(), form_id) {
+        Ok(found) => {
+            match found {
+                Some(value) => { return Ok(value); },
+                None => { return Ok(""); },
+            }
+        },
+        Err(e) => { return Err(storage_fail("E_STORAGE_WIDGET_GET", e)); },
+    }
+}
+
+pub fn storage_widget_put(form_id: &Str, key_alias: &Str) -> Result<(), Str> {
+    match pref_put_str(const_aigis_pref_widget(), form_id, key_alias) {
+        Ok(_) => { return Ok(()); },
+        Err(e) => { return Err(storage_fail("E_STORAGE_WIDGET_PUT", e)); },
+    }
+}
+
+pub fn storage_widget_remove(form_id: &Str) -> Result<(), Str> {
+    match pref_remove_str(const_aigis_pref_widget(), form_id) {
+        Ok(_) => { return Ok(()); },
+        Err(e) => { return Err(storage_fail("E_STORAGE_WIDGET_REMOVE", e)); },
+    }
+}

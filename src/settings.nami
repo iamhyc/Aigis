@@ -1,0 +1,193 @@
+// settings.nami — the user preferences (rewrite of common/settings.ets).
+//
+// The persisted form is the ETS pair array: JSON of Array.from(preferences.entries()),
+// i.e. [["EnableManualInput", false], ["AppLanguage", "default"], ...]. Every value is a
+// Bool or a Str (a setting's choice is its token, exactly the ETS strings); the decode
+// starts from the defaults and applies the entries it reads, so a missing key falls back
+// to the ETS DefaultUserPreferences value.
+
+use core::*;
+use std::*;
+use json::{
+    JsonValue, json_array, json_as_array, json_as_bool, json_as_str, json_bool,
+    json_parse, json_string,
+};
+
+pub struct Settings {
+    pub enable_manual_input: Bool,
+    pub enable_double_click_copy: Bool,
+    pub disable_add_confirm: Bool,
+    pub preview_next_token: Bool,
+    pub app_language: Str,
+    pub dark_mode: Str,
+    pub view_mode: Str,
+    pub digit_group: Str,
+    pub show_account_name: Str,
+    pub item_sort_order: Str,
+    pub show_issuer_icons: Bool,
+    pub password_reminder_period: Str,
+    pub enable_screen_security: Bool,
+    pub enable_biometric_unlock: Bool,
+    pub auth_type_priority: Str,
+    pub enable_biometric_auth: Bool,
+    pub enable_backup_reminder: Bool,
+}
+
+pub fn settings_default() -> Settings {
+    return Settings {
+        enable_manual_input: false,
+        enable_double_click_copy: false,
+        disable_add_confirm: false,
+        preview_next_token: false,
+        app_language: "default",
+        dark_mode: "default",
+        view_mode: "compact",
+        digit_group: "3",
+        show_account_name: "always",
+        item_sort_order: "custom",
+        show_issuer_icons: true,
+        password_reminder_period: "biweekly",
+        enable_screen_security: true,
+        enable_biometric_unlock: false,
+        auth_type_priority: "face",
+        enable_biometric_auth: false,
+        enable_backup_reminder: true,
+    };
+}
+
+fn settings_bool_pair(key: &Str, value: Bool) -> JsonValue {
+    let pair: List<JsonValue> = [];
+    pair.push(json_string(key));
+    pair.push(json_bool(value));
+    return json_array(pair);
+}
+
+fn settings_str_pair(key: &Str, value: &Str) -> JsonValue {
+    let pair: List<JsonValue> = [];
+    pair.push(json_string(key));
+    pair.push(json_string(value));
+    return json_array(pair);
+}
+
+// settings_to_json writes the ETS order (general, outlook, icons, security, backup) so a
+// settings backup compares byte for byte with the ETS-produced one.
+pub fn settings_to_json(settings: &Settings) -> JsonValue {
+    let entries: List<JsonValue> = [];
+    entries.push(settings_bool_pair("EnableManualInput", settings.enable_manual_input));
+    entries.push(settings_bool_pair("EnableDoubleClickCopy", settings.enable_double_click_copy));
+    entries.push(settings_bool_pair("DisableAddConfirm", settings.disable_add_confirm));
+    entries.push(settings_bool_pair("PreviewNextToken", settings.preview_next_token));
+    entries.push(settings_str_pair("AppLanguage", settings.app_language));
+    entries.push(settings_str_pair("DarkMode", settings.dark_mode));
+    entries.push(settings_str_pair("ViewMode", settings.view_mode));
+    entries.push(settings_str_pair("DigitGroup", settings.digit_group));
+    entries.push(settings_str_pair("ShowAccountName", settings.show_account_name));
+    entries.push(settings_str_pair("ItemSortOrder", settings.item_sort_order));
+    entries.push(settings_bool_pair("ShowIssuerIcons", settings.show_issuer_icons));
+    entries.push(settings_str_pair("PasswordReminderPeriod", settings.password_reminder_period));
+    entries.push(settings_bool_pair("EnableScreenSecurity", settings.enable_screen_security));
+    entries.push(settings_bool_pair("EnableBiometricUnlock", settings.enable_biometric_unlock));
+    entries.push(settings_str_pair("AuthTypePriority", settings.auth_type_priority));
+    entries.push(settings_bool_pair("EnableBiometricAuth", settings.enable_biometric_auth));
+    entries.push(settings_bool_pair("EnableBackupReminder", settings.enable_backup_reminder));
+    return json_array(entries);
+}
+
+fn settings_apply_bool(mut settings: &mut Settings, key: &Str, value: Bool) {
+    if key == "EnableManualInput" {
+        settings.enable_manual_input = value;
+    } else if key == "EnableDoubleClickCopy" {
+        settings.enable_double_click_copy = value;
+    } else if key == "DisableAddConfirm" {
+        settings.disable_add_confirm = value;
+    } else if key == "PreviewNextToken" {
+        settings.preview_next_token = value;
+    } else if key == "ShowIssuerIcons" {
+        settings.show_issuer_icons = value;
+    } else if key == "EnableScreenSecurity" {
+        settings.enable_screen_security = value;
+    } else if key == "EnableBiometricUnlock" {
+        settings.enable_biometric_unlock = value;
+    } else if key == "EnableBiometricAuth" {
+        settings.enable_biometric_auth = value;
+    } else if key == "EnableBackupReminder" {
+        settings.enable_backup_reminder = value;
+    }
+}
+
+fn settings_apply_str(mut settings: &mut Settings, key: &Str, value: Str) {
+    if key == "AppLanguage" {
+        settings.app_language = value;
+    } else if key == "DarkMode" {
+        settings.dark_mode = value;
+    } else if key == "ViewMode" {
+        settings.view_mode = value;
+    } else if key == "DigitGroup" {
+        settings.digit_group = value;
+    } else if key == "ShowAccountName" {
+        settings.show_account_name = value;
+    } else if key == "ItemSortOrder" {
+        settings.item_sort_order = value;
+    } else if key == "PasswordReminderPeriod" {
+        settings.password_reminder_period = value;
+    } else if key == "AuthTypePriority" {
+        settings.auth_type_priority = value;
+    }
+}
+
+pub fn settings_from_json(value: JsonValue) -> Settings {
+    let mut settings = settings_default();
+    let entries = match json_as_array(value) {
+        Some(v) => v,
+        None => { return settings; },
+    };
+    let mut i = 0;
+    while i < entries.length() {
+        match json_as_array(entries[i]) {
+            Some(pair) => {
+                if pair.length() >= 2 {
+                    let key = match json_as_str(pair[0]) { Some(v) => v, None => "" };
+                    let last = pair.length() - 1;
+                    match json_as_bool(pair[1]) {
+                        Some(flag) => { settings_apply_bool(&mut settings, &key, flag); },
+                        None => {
+                            match json_as_str(pair[last]) {
+                                Some(text) => { settings_apply_str(&mut settings, &key, text); },
+                                None => { },
+                            }
+                        },
+                    }
+                }
+            },
+            None => { },
+        }
+        i += 1;
+    }
+    return settings;
+}
+
+pub fn settings_from_text(text: &Str) -> Settings {
+    match json_parse_text(text) {
+        Some(value) => { return settings_from_json(value); },
+        None => { return settings_default(); },
+    }
+}
+
+// A tiny wrapper so the caller does not need json_parse's Result in every branch.
+fn json_parse_text(text: &Str) -> Option<JsonValue> {
+    match json_parse(text) {
+        Ok(value) => { return Some(value); },
+        Err(_) => { return None; },
+    }
+}
+
+
+// The SettingsPage setters: the same key dispatch settings_from_json uses, exposed so the
+// page writes one setting by its ETS name instead of naming the Settings field.
+pub fn settings_set_str(settings: &mut Settings, key: &Str, value: &Str) {
+    settings_apply_str(settings, key, value);
+}
+
+pub fn settings_set_bool(settings: &mut Settings, key: &Str, value: Bool) {
+    settings_apply_bool(settings, key, value);
+}

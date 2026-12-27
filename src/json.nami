@@ -1,0 +1,687 @@
+// A1X2 — Aigis import/export JSON model: RFC 8259 parser, serializer and value model.
+//
+// App asset (work/migrate-align/Aigis/nami/src), NOT the NAMI language layer: not
+// in nami/prelude and not in nami/std (Q9/Q85). The four K2 kits have no JSON binding:
+// the SDK's @ohos.util.json carries Object-typed JS values, and NAMI's static type
+// system has no Object. So JSON stays plain NAMI over the core prelude (the same
+// split as A1T2's RFC 4648 base32), applied to the import/export text the fileIo kit
+// reads and writes (ie_read_text / ie_write_text).
+//
+// Surface:
+//   JsonValue        JsonNull | JsonBool(Bool) | JsonNumber(Str) | JsonString(Str)
+//                    | JsonArray(List<JsonValue>) | JsonObject(List<JsonMember>)
+//   JsonMember       { key: Str, value: JsonValue }
+//   json_parse(text: &Str) -> Result<JsonValue, Str>
+//   json_stringify(value: JsonValue) -> Str
+//   constructors     json_null / json_bool / json_int / json_number / json_string /
+//                    json_array / json_object / json_member
+//   readers          json_is_null / json_as_bool / json_as_int / json_as_str /
+//                    json_as_array / json_as_object / json_object_get /
+//                    json_member_index
+//
+// Number model: JsonNumber keeps the ORIGINAL JSON lexeme (validated against the
+// RFC 8259 grammar). A number is never routed through Float, so a 64-bit counter
+// or an iteration count survives a parse+stringify round trip byte for byte and
+// an integer consumer decides its own Int range (json_as_int: plain integer
+// lexeme that round-trips through Int's 53-bit spelling; anything else is None).
+//
+// Errors: Result<T, Str>; the message starts with "json: " and names the offset
+// (UTF-16 code units) of the first refusal. Fail-closed highlights:
+//   * object keys must be strings and must not repeat (a duplicate key is an
+//     error, never "last one wins" — two readers must not disagree);
+//   * trailing commas, unquoted keys, comments, NaN/Infinity and leading zeros
+//     follow RFC 8259 and are refused;
+//   * a string may not carry an unescaped C0 control unit, a bad escape, or a
+//     lone surrogate escape; an escaped surrogate pair becomes one code point;
+//   * nesting deeper than 64 is refused instead of exhausting the stack.
+//
+// The writer escapes quote (34), backslash (92), the five C0 shorthands and every
+// other C0 unit as \u00XX. Non-ASCII text is emitted unchanged; the transport is
+// UTF-8 (ie_utf8_encode / ie_utf8_decode).
+//
+// Checked-compile fixes vs A1X's std draft: local alphabet binding in the codec
+// helpers (E5339), a trailing return after the two while-true loops (E3014), and
+// let mut parts in json_stringify (E3007).
+//
+// No user generics, traits, closures or ?: plain functions only.
+
+use core::*;
+use core_coll::*;
+
+pub enum JsonValue {
+    JsonNull,
+    JsonBool(Bool),
+    JsonNumber(Str),
+    JsonString(Str),
+    JsonArray(List<JsonValue>),
+    JsonObject(List<JsonMember>),
+}
+
+pub struct JsonMember {
+    pub key: Str,
+    pub value: JsonValue,
+}
+
+// One value plus the UTF-16 index just past it.
+struct JsonStep {
+    value: JsonValue,
+    next: Int,
+}
+
+// One decoded string plus the index just past its closing quote.
+struct JsonTextStep {
+    text: Str,
+    next: Int,
+}
+
+// ── constructors ─────────────────────────────────────────────────────────────
+
+pub fn json_null() -> JsonValue {
+    return JsonValue::JsonNull;
+}
+
+pub fn json_bool(value: Bool) -> JsonValue {
+    return JsonValue::JsonBool(value);
+}
+
+pub fn json_int(value: Int) -> JsonValue {
+    return JsonValue::JsonNumber(int_to_str(value));
+}
+
+pub fn json_string(value: Str) -> JsonValue {
+    return JsonValue::JsonString(value);
+}
+
+pub fn json_array(items: List<JsonValue>) -> JsonValue {
+    return JsonValue::JsonArray(items);
+}
+
+pub fn json_object(members: List<JsonMember>) -> JsonValue {
+    return JsonValue::JsonObject(members);
+}
+
+pub fn json_member(key: Str, value: JsonValue) -> JsonMember {
+    return JsonMember { key: key, value: value };
+}
+
+// Takes a number lexeme (no surrounding whitespace), validates it and keeps it as
+// the JsonNumber payload. "1", "-12", "0.5", "1e3" are accepted; "01", "+1",
+// ".5", "1.", "NaN" are not.
+pub fn json_number(text: &Str) -> Result<JsonValue, Str> {
+    let step = match json_number_scan(text, 0) {
+        Ok(value) => value,
+        Err(message) => { return Err(message); }
+    };
+    if step.next != text.length() {
+        return Err("json: trailing content after number at " + int_to_str(step.next));
+    }
+    return Ok(step.value);
+}
+
+// ── readers (by value: the consumer owns the parsed tree) ────────────────────
+
+pub fn json_is_null(value: JsonValue) -> Bool {
+    match value {
+        JsonValue::JsonNull => { return true; },
+        _ => { return false; },
+    }
+}
+
+pub fn json_as_bool(value: JsonValue) -> Option<Bool> {
+    match value {
+        JsonValue::JsonBool(inner) => { return Some(inner); },
+        _ => { return None; },
+    }
+}
+
+pub fn json_as_str(value: JsonValue) -> Option<Str> {
+    match value {
+        JsonValue::JsonString(inner) => { return Some(inner); },
+        _ => { return None; },
+    }
+}
+
+pub fn json_as_array(value: JsonValue) -> Option<List<JsonValue> > {
+    match value {
+        JsonValue::JsonArray(inner) => { return Some(inner); },
+        _ => { return None; },
+    }
+}
+
+pub fn json_as_object(value: JsonValue) -> Option<List<JsonMember> > {
+    match value {
+        JsonValue::JsonObject(inner) => { return Some(inner); },
+        _ => { return None; },
+    }
+}
+
+// Plain-integer numbers only. The lexeme must be the canonical decimal spelling
+// of the Int it names (so "-0", "1.0" and "1e3" are not integers here), which
+// makes the conversion exact and repeatable.
+pub fn json_as_int(value: JsonValue) -> Option<Int> {
+    match value {
+        JsonValue::JsonNumber(text) => { return json_number_to_int(&text); },
+        _ => { return None; },
+    }
+}
+
+fn json_number_to_int(text: &Str) -> Option<Int> {
+    let n = text.length();
+    if n == 0 {
+        return None;
+    }
+    let mut i = 0;
+    let mut negative = false;
+    if str_code_unit_at(text, i) == 45 {
+        negative = true;
+        i += 1;
+    }
+    if i >= n {
+        return None;
+    }
+    let mut value = 0;
+    while i < n {
+        let unit = str_code_unit_at(text, i);
+        if unit < 48 || unit > 57 {
+            return None;
+        }
+        value = value * 10 + (unit - 48);
+        i += 1;
+    }
+    if negative {
+        value = 0 - value;
+    }
+    if int_to_str(value) != text {
+        return None;
+    }
+    return Some(value);
+}
+
+// Index of the first member named key, -1 when absent.
+fn json_member_index_raw(members: &List<JsonMember>, key: &Str) -> Int {
+    let mut i = 0;
+    while i < members.length() {
+        if members[i].key == key {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn json_member_index(members: &List<JsonMember>, key: &Str) -> Option<Int> {
+    let index = json_member_index_raw(members, key);
+    if index < 0 {
+        return None;
+    }
+    return Some(index);
+}
+
+// Consumes the value: the object is searched and the matching member's value is
+// returned. None when the value is not an object or the key is absent.
+pub fn json_object_get(value: JsonValue, key: &Str) -> Option<JsonValue> {
+    match value {
+        JsonValue::JsonObject(members) => {
+            let index = json_member_index_raw(&members, key);
+            if index < 0 {
+                return None;
+            }
+            return Some(members[index].value);
+        },
+        _ => { return None; },
+    }
+}
+
+// ── parser ───────────────────────────────────────────────────────────────────
+
+fn json_max_depth() -> Int {
+    return 64;
+}
+
+fn json_is_space(unit: Int) -> Bool {
+    return unit == 32 || unit == 9 || unit == 10 || unit == 13;
+}
+
+fn json_skip_space(text: &Str, at: Int) -> Int {
+    let n = text.length();
+    let mut i = at;
+    while i < n && json_is_space(str_code_unit_at(text, i)) {
+        i += 1;
+    }
+    return i;
+}
+
+fn json_hex_unit(code: Int) -> Int {
+    if code >= 48 && code <= 57 {
+        return code - 48;
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55;
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87;
+    }
+    return -1;
+}
+
+pub fn json_parse(text: &Str) -> Result<JsonValue, Str> {
+    let start = json_skip_space(text, 0);
+    let step = match json_parse_value(text, start, 0) {
+        Ok(value) => value,
+        Err(message) => { return Err(message); }
+    };
+    let end = json_skip_space(text, step.next);
+    if end != text.length() {
+        return Err("json: trailing content at " + int_to_str(end));
+    }
+    return Ok(step.value);
+}
+
+fn json_parse_value(text: &Str, at: Int, depth: Int) -> Result<JsonStep, Str> {
+    if depth > json_max_depth() {
+        return Err("json: nesting deeper than " + int_to_str(json_max_depth()) + " at " + int_to_str(at));
+    }
+    let n = text.length();
+    if at >= n {
+        return Err("json: unexpected end at " + int_to_str(at));
+    }
+    let unit = str_code_unit_at(text, at);
+    if unit == 123 {
+        return json_parse_object(text, at, depth + 1);
+    }
+    if unit == 91 {
+        return json_parse_array(text, at, depth + 1);
+    }
+    if unit == 34 {
+        let step = match json_parse_string(text, at) {
+            Ok(value) => value,
+            Err(message) => { return Err(message); }
+        };
+        return Ok(JsonStep { value: JsonValue::JsonString(step.text), next: step.next });
+    }
+    if unit == 116 {
+        return json_parse_literal(text, at, "true", JsonValue::JsonBool(true));
+    }
+    if unit == 102 {
+        return json_parse_literal(text, at, "false", JsonValue::JsonBool(false));
+    }
+    if unit == 110 {
+        return json_parse_literal(text, at, "null", JsonValue::JsonNull);
+    }
+    if unit == 45 || (unit >= 48 && unit <= 57) {
+        return json_number_scan(text, at);
+    }
+    return Err("json: unexpected character at " + int_to_str(at));
+}
+
+fn json_parse_literal(text: &Str, at: Int, word: Str, value: JsonValue) -> Result<JsonStep, Str> {
+    let n = text.length();
+    let width = word.length();
+    if at + width > n {
+        return Err("json: unexpected end at " + int_to_str(at));
+    }
+    if str_slice_units(text, at, at + width) != word {
+        return Err("json: invalid literal at " + int_to_str(at));
+    }
+    return Ok(JsonStep { value: value, next: at + width });
+}
+
+fn json_number_scan(text: &Str, at: Int) -> Result<JsonStep, Str> {
+    let n = text.length();
+    let mut i = at;
+    if i < n && str_code_unit_at(text, i) == 45 {
+        i += 1;
+    }
+    if i >= n {
+        return Err("json: invalid number at " + int_to_str(at));
+    }
+    let unit = str_code_unit_at(text, i);
+    if unit == 48 {
+        i += 1;
+    } else if unit >= 49 && unit <= 57 {
+        i += 1;
+        while i < n && str_code_unit_at(text, i) >= 48 && str_code_unit_at(text, i) <= 57 {
+            i += 1;
+        }
+    } else {
+        return Err("json: invalid number at " + int_to_str(at));
+    }
+    if i < n && str_code_unit_at(text, i) == 46 {
+        i += 1;
+        let digits_from = i;
+        while i < n && str_code_unit_at(text, i) >= 48 && str_code_unit_at(text, i) <= 57 {
+            i += 1;
+        }
+        if i == digits_from {
+            return Err("json: invalid number at " + int_to_str(at));
+        }
+    }
+    if i < n && (str_code_unit_at(text, i) == 101 || str_code_unit_at(text, i) == 69) {
+        i += 1;
+        if i < n && (str_code_unit_at(text, i) == 43 || str_code_unit_at(text, i) == 45) {
+            i += 1;
+        }
+        let digits_from = i;
+        while i < n && str_code_unit_at(text, i) >= 48 && str_code_unit_at(text, i) <= 57 {
+            i += 1;
+        }
+        if i == digits_from {
+            return Err("json: invalid number at " + int_to_str(at));
+        }
+    }
+    return Ok(JsonStep { value: JsonValue::JsonNumber(str_slice_units(text, at, i)), next: i });
+}
+
+fn json_parse_string(text: &Str, at: Int) -> Result<JsonTextStep, Str> {
+    let n = text.length();
+    let mut i = at + 1;
+    let mut run_start = i;
+    let parts: List<Str> = [];
+    while i < n {
+        let unit = str_code_unit_at(text, i);
+        if unit == 34 {
+            if i > run_start {
+                parts.push(str_slice_units(text, run_start, i));
+            }
+            return Ok(JsonTextStep { text: list_str_join(&parts, ""), next: i + 1 });
+        }
+        if unit == 92 {
+            if i > run_start {
+                parts.push(str_slice_units(text, run_start, i));
+            }
+            let step = match json_parse_escape(text, i) {
+                Ok(value) => value,
+                Err(message) => { return Err(message); }
+            };
+            parts.push(step.text);
+            i = step.next;
+            run_start = i;
+        } else if unit < 32 {
+            return Err("json: unescaped control character at " + int_to_str(i));
+        } else {
+            i += 1;
+        }
+    }
+    return Err("json: unterminated string at " + int_to_str(at));
+}
+
+fn json_parse_escape(text: &Str, at: Int) -> Result<JsonTextStep, Str> {
+    let n = text.length();
+    if at + 1 >= n {
+        return Err("json: unterminated escape at " + int_to_str(at));
+    }
+    let code = str_code_unit_at(text, at + 1);
+    if code == 117 {
+        return json_parse_unicode_escape(text, at + 1);
+    }
+    if code == 34 {
+        return Ok(JsonTextStep { text: "\"", next: at + 2 });
+    }
+    if code == 92 {
+        return Ok(JsonTextStep { text: "\\", next: at + 2 });
+    }
+    if code == 47 {
+        return Ok(JsonTextStep { text: "/", next: at + 2 });
+    }
+    if code == 98 {
+        return Ok(JsonTextStep { text: Str::from_char_code(8), next: at + 2 });
+    }
+    if code == 102 {
+        return Ok(JsonTextStep { text: Str::from_char_code(12), next: at + 2 });
+    }
+    if code == 110 {
+        return Ok(JsonTextStep { text: Str::from_char_code(10), next: at + 2 });
+    }
+    if code == 114 {
+        return Ok(JsonTextStep { text: Str::from_char_code(13), next: at + 2 });
+    }
+    if code == 116 {
+        return Ok(JsonTextStep { text: Str::from_char_code(9), next: at + 2 });
+    }
+    return Err("json: invalid escape at " + int_to_str(at));
+}
+
+// at points at the "u" of a \uXXXX escape. Four hex digits give one UTF-16 code
+// unit; a high surrogate must be followed by its \u low surrogate and becomes one
+// code point. Any lone surrogate is refused.
+fn json_parse_unicode_escape(text: &Str, at: Int) -> Result<JsonTextStep, Str> {
+    let n = text.length();
+    if at + 5 > n {
+        return Err("json: truncated unicode escape at " + int_to_str(at - 1));
+    }
+    let mut code = 0;
+    let mut k = 0;
+    while k < 4 {
+        let digit = json_hex_unit(str_code_unit_at(text, at + 1 + k));
+        if digit < 0 {
+            return Err("json: invalid unicode escape at " + int_to_str(at - 1));
+        }
+        code = code * 16 + digit;
+        k += 1;
+    }
+    let next = at + 5;
+    if code >= 55296 && code <= 56319 {
+        if next + 6 > n {
+            return Err("json: lone surrogate escape at " + int_to_str(at - 1));
+        }
+        if str_code_unit_at(text, next) != 92 || str_code_unit_at(text, next + 1) != 117 {
+            return Err("json: lone surrogate escape at " + int_to_str(at - 1));
+        }
+        let mut low = 0;
+        let mut m = 0;
+        while m < 4 {
+            let digit = json_hex_unit(str_code_unit_at(text, next + 2 + m));
+            if digit < 0 {
+                return Err("json: invalid unicode escape at " + int_to_str(next));
+            }
+            low = low * 16 + digit;
+            m += 1;
+        }
+        if low < 56320 || low > 57343 {
+            return Err("json: lone surrogate escape at " + int_to_str(at - 1));
+        }
+        let point = 65536 + (code - 55296) * 1024 + (low - 56320);
+        return Ok(JsonTextStep { text: Str::from_code_point(point), next: next + 6 });
+    }
+    if code >= 56320 && code <= 57343 {
+        return Err("json: lone surrogate escape at " + int_to_str(at - 1));
+    }
+    return Ok(JsonTextStep { text: Str::from_char_code(code), next: next });
+}
+
+fn json_parse_array(text: &Str, at: Int, depth: Int) -> Result<JsonStep, Str> {
+    let n = text.length();
+    let mut i = json_skip_space(text, at + 1);
+    let items: List<JsonValue> = [];
+    if i < n && str_code_unit_at(text, i) == 93 {
+        return Ok(JsonStep { value: JsonValue::JsonArray(items), next: i + 1 });
+    }
+    while true {
+        let step = match json_parse_value(text, i, depth) {
+            Ok(value) => value,
+            Err(message) => { return Err(message); }
+        };
+        items.push(step.value);
+        i = json_skip_space(text, step.next);
+        if i >= n {
+            return Err("json: unterminated array at " + int_to_str(at));
+        }
+        let unit = str_code_unit_at(text, i);
+        if unit == 93 {
+            return Ok(JsonStep { value: JsonValue::JsonArray(items), next: i + 1 });
+        }
+        if unit != 44 {
+            return Err("json: expected ',' or ']' at " + int_to_str(i));
+        }
+        i = json_skip_space(text, i + 1);
+        if i < n && str_code_unit_at(text, i) == 93 {
+            return Err("json: trailing comma at " + int_to_str(i));
+        }
+    }
+    return Err("json: array loop ended without a value at " + int_to_str(at));
+}
+
+fn json_parse_object(text: &Str, at: Int, depth: Int) -> Result<JsonStep, Str> {
+    let n = text.length();
+    let mut i = json_skip_space(text, at + 1);
+    let members: List<JsonMember> = [];
+    if i < n && str_code_unit_at(text, i) == 125 {
+        return Ok(JsonStep { value: JsonValue::JsonObject(members), next: i + 1 });
+    }
+    // A List<Str> seen set, not Map<Str, Int>: the ABC Map path threw TypeError
+    // "Cannot read property set of undefined" in core_coll.map_str_int_put on the device
+    // (jscrash 2026-12-27 00:33), which would abort vault_load before reading the store.
+    // A JSON object has a handful of keys, so a linear scan is the same logic.
+    let mut seen_keys: List<Str> = [];
+    while true {
+        if i >= n {
+            return Err("json: unterminated object at " + int_to_str(at));
+        }
+        if str_code_unit_at(text, i) != 34 {
+            return Err("json: object key must be a string at " + int_to_str(i));
+        }
+        let key_step = match json_parse_string(text, i) {
+            Ok(value) => value,
+            Err(message) => { return Err(message); }
+        };
+        let key = key_step.text;
+        let mut dup = false;
+        let mut si = 0;
+        while si < seen_keys.length() {
+            if seen_keys[si] == key {
+                dup = true;
+            }
+            si += 1;
+        }
+        if dup {
+            return Err("json: duplicate object key at " + int_to_str(i));
+        }
+        seen_keys.push(key);
+        i = json_skip_space(text, key_step.next);
+        if i >= n || str_code_unit_at(text, i) != 58 {
+            return Err("json: expected ':' at " + int_to_str(i));
+        }
+        i = json_skip_space(text, i + 1);
+        let value_step = match json_parse_value(text, i, depth) {
+            Ok(value) => value,
+            Err(message) => { return Err(message); }
+        };
+        members.push(JsonMember { key: key, value: value_step.value });
+        i = json_skip_space(text, value_step.next);
+        if i >= n {
+            return Err("json: unterminated object at " + int_to_str(at));
+        }
+        let unit = str_code_unit_at(text, i);
+        if unit == 125 {
+            return Ok(JsonStep { value: JsonValue::JsonObject(members), next: i + 1 });
+        }
+        if unit != 44 {
+            return Err("json: expected ',' or '}' at " + int_to_str(i));
+        }
+        i = json_skip_space(text, i + 1);
+        if i < n && str_code_unit_at(text, i) == 125 {
+            return Err("json: trailing comma at " + int_to_str(i));
+        }
+    }
+    return Err("json: object loop ended without a value at " + int_to_str(at));
+}
+
+// ── writer ───────────────────────────────────────────────────────────────────
+
+pub fn json_stringify(value: JsonValue) -> Str {
+    let mut parts: List<Str> = [];
+    json_write(value, &mut parts);
+    return list_str_join(&parts, "");
+}
+
+fn json_write(value: JsonValue, out: &mut List<Str>) {
+    match value {
+        JsonValue::JsonNull => { out.push("null"); },
+        JsonValue::JsonBool(inner) => {
+            if inner {
+                out.push("true");
+            } else {
+                out.push("false");
+            }
+        },
+        JsonValue::JsonNumber(text) => { out.push(text); },
+        JsonValue::JsonString(text) => { json_write_string(&text, out); },
+        JsonValue::JsonArray(items) => { json_write_array(items, out); },
+        JsonValue::JsonObject(members) => { json_write_object(members, out); },
+    }
+}
+
+fn json_write_array(items: List<JsonValue>, out: &mut List<Str>) {
+    out.push("[");
+    let mut i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out.push(",");
+        }
+        json_write(items[i], out);
+        i += 1;
+    }
+    out.push("]");
+}
+
+fn json_write_object(members: List<JsonMember>, out: &mut List<Str>) {
+    out.push("{");
+    let mut i = 0;
+    while i < members.length() {
+        if i > 0 {
+            out.push(",");
+        }
+        json_write_string(&members[i].key, out);
+        out.push(":");
+        json_write(members[i].value, out);
+        i += 1;
+    }
+    out.push("}");
+}
+
+fn json_write_string(text: &Str, out: &mut List<Str>) {
+    out.push("\"");
+    let n = text.length();
+    let mut run_start = 0;
+    let mut i = 0;
+    while i < n {
+        let code = str_code_unit_at(text, i);
+        if code == 34 || code == 92 || code < 32 {
+            if i > run_start {
+                out.push(str_slice_units(text, run_start, i));
+            }
+            out.push(json_escape_sequence(code));
+            run_start = i + 1;
+        }
+        i += 1;
+    }
+    if run_start < n {
+        out.push(str_slice_units(text, run_start, n));
+    }
+    out.push("\"");
+}
+
+fn json_escape_sequence(code: Int) -> Str {
+    if code == 34 {
+        return "\\\"";
+    }
+    if code == 92 {
+        return "\\\\";
+    }
+    if code == 8 {
+        return "\\b";
+    }
+    if code == 12 {
+        return "\\f";
+    }
+    if code == 10 {
+        return "\\n";
+    }
+    if code == 13 {
+        return "\\r";
+    }
+    if code == 9 {
+        return "\\t";
+    }
+    return "\\u00" + hex_digit(int_div(code, 16)) + hex_digit(code % 16);
+}

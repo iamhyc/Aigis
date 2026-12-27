@@ -1,0 +1,738 @@
+// pages/SettingsPage.nami — all user settings, password setup, icon packs and
+// import/export (rewrite of pages/SettingsPage.ets).
+//
+// The page reads the same AppState the Index page saves: on appear it loads the store, the
+// value edits write the setting back through vault_set_setting and persist. Dialogs are
+// state-driven overlays (components/dialogs.nami), not promptAction calls.
+
+use core::*;
+use std::*;
+use arkui::*;
+use consts::*;
+use model::{IconPackStore, MasterKey, model_master_key, model_pbkdf2_material};
+use settings::{Settings, settings_default};
+use vault::{
+    AppState, vault_empty_state, vault_load, vault_save, vault_set_setting, vault_set_setting_bool,
+    vault_rekey_secrets,
+};
+use auth::{
+    AtlAuthResult, auth_empty_result, auth_validate, auth_acquire, auth_validate_password,
+    auth_generate_master_key_v2, auth_atl1_available, auth_atl3_available,
+    auth_seal_secret, auth_delete_key,
+};
+use import_export::ie_random_uuid;
+use transfer::{transfer_import_file, transfer_export_aigis, transfer_import_icon_pack,
+    transfer_remove_icon_pack, transfer_apply_icon_pack};
+use components::AppLock::AppLock;
+use components::dialogs::{NewPasswordInputDialog, ChangePasswordInputDialog, PasswordInputDialog,
+    CustomSelectDialog};
+use components::setting_rows::{SettingGroupHeader, SettingLink, SettingToggle, SettingSelect,
+    SettingCollapsable, SettingIconPack, SettingInfo, NoInternetHyperLink};
+use labels::*;
+use theme::*;
+
+#[page]
+pub struct SettingsPage {
+    state app: AppState = vault_empty_state(),
+    state icon_packs_collapsed: Bool = true,
+    state new_password_shown: Bool = false,
+    state change_password_shown: Bool = false,
+    state import_select_shown: Bool = false,
+    state export_select_shown: Bool = false,
+    state password_dialog_shown: Bool = false,
+    state password_dialog_title: Resource = __nami_text_resource(""),
+    state password_dialog_usage: Resource = __nami_text_resource(""),
+    state password_dialog_optional: Bool = false,
+    state password_dialog_has_option: Bool = false,
+    state password_dialog_option: Resource = __nami_text_resource(""),
+    state pending_import_type: Str = "",
+    state pending_import_uri: Str = "",
+    state pending_export_type: Str = "",
+    state pending_export_uri: Str = "",
+
+    on appear() {
+        self.reload();
+    }
+
+    on page_show() {
+        self.reload();
+    }
+
+    fn view(self) -> View {
+        Stack(padding: 0, width: pct(100), height: pct(100), background: tone_face()) {
+            Column(gap: 0, padding: 0, width: pct(100), height: pct(100)) {
+                Row(gap: 10, padding: 12, width: pct(100), background: tone_background()) {
+                    Button(on_click: || { back_route(); }, padding: 8, background: tone_transparent()) {
+                        Text(font_size: 22) { "‹" };
+                    };
+                    Text(font_size: 24, font_weight: FontWeight::Bold) { self.t_settings_page_title() };
+                };
+                if self.app.settings.enable_biometric_unlock && !self.atl_valid() {
+                    AppLock(auth_level: "ATL1", priority: self.app.settings.auth_type_priority,
+                        on_unlocked: |r: AtlAuthResult| { self.on_unlocked(r); }) { };
+                } else {
+                    List(gap: 10, padding: 10, width: pct(100), height: pct(100)) {
+                        // ── General ─────────────────────────────────────────────────────────────────
+                        ListItem() { SettingGroupHeader(name: self.t_section_title_general()) { }; };
+                        ListItem() {
+                            SettingToggle(title: self.t_setting_enable_manual_input_title(),
+                                description: self.t_setting_enable_manual_input_desc(),
+                                has_description: true,
+                                checked: self.app.settings.enable_manual_input,
+                                on_change: |on: Bool| { self.set_bool("EnableManualInput", on); }) { };
+                        };
+                        ListItem() {
+                            SettingToggle(title: self.t_setting_enable_double_click_copy_title(),
+                                description: self.t_setting_enable_double_click_copy_desc(),
+                                has_description: true,
+                                checked: self.app.settings.enable_double_click_copy,
+                                on_change: |on: Bool| { self.set_bool("EnableDoubleClickCopy", on); }) { };
+                        };
+                        ListItem() {
+                            SettingToggle(title: self.t_setting_enable_add_token_no_confirmation(),
+                                description: self.t_setting_enable_add_token_no_confirmation_desc(),
+                                has_description: true,
+                                checked: self.app.settings.disable_add_confirm,
+                                on_change: |on: Bool| { self.set_bool("DisableAddConfirm", on); }) { };
+                        };
+                        ListItem() {
+                            SettingToggle(title: self.t_setting_preview_next_token_title(),
+                                description: self.t_setting_preview_next_token_desc(),
+                                has_description: true,
+                                checked: self.app.settings.preview_next_token,
+                                on_change: |on: Bool| { self.set_bool("PreviewNextToken", on); }) { };
+                        };
+
+                        // ── Outlook ─────────────────────────────────────────────────────────────────
+                        ListItem() { SettingGroupHeader(name: self.t_section_title_outlook()) { }; };
+                        ListItem() {
+                            SettingSelect(title: self.t_setting_language(),
+                                entries: const_language_labels(), values: const_app_languages(),
+                                selected: self.app.settings.app_language,
+                                on_select: |value: Str| { self.set_str("AppLanguage", value); }) { };
+                        };
+                        ListItem() {
+                            SettingSelect(title: self.t_setting_dark_mode_title(),
+                                entries: const_dark_mode_labels(), values: const_dark_modes(),
+                                selected: self.app.settings.dark_mode,
+                                on_select: |value: Str| { self.set_str("DarkMode", value); }) { };
+                        };
+                        ListItem() {
+                            SettingSelect(title: self.t_setting_view_mode_title(),
+                                entries: const_view_mode_labels(), values: const_view_modes(),
+                                selected: self.app.settings.view_mode,
+                                on_select: |value: Str| { self.set_str("ViewMode", value); }) { };
+                        };
+                        ListItem() {
+                            SettingSelect(title: self.t_setting_digit_group_title(),
+                                entries: const_digit_group_labels(), values: const_digit_groups(),
+                                selected: self.app.settings.digit_group,
+                                on_select: |value: Str| { self.set_str("DigitGroup", value); }) { };
+                        };
+                        ListItem() {
+                            SettingSelect(title: self.t_setting_show_account_name(),
+                                entries: const_show_account_name_labels(), values: const_show_account_names(),
+                                selected: self.app.settings.show_account_name,
+                                on_select: |value: Str| { self.set_str("ShowAccountName", value); }) { };
+                        };
+
+                        // ── Icons ───────────────────────────────────────────────────────────────────
+                        ListItem() { SettingGroupHeader(name: self.t_section_title_icons()) { }; };
+                        ListItem() {
+                            SettingToggle(title: self.t_setting_show_issuer_icons(),
+                                checked: self.app.settings.show_issuer_icons,
+                                on_change: |on: Bool| { self.set_bool("ShowIssuerIcons", on); }) { };
+                        };
+                        ListItem() {
+                            SettingCollapsable(title: self.t_setting_icon_pack_title(),
+                                description: self.t_setting_icon_pack_desc(),
+                                has_description: true,
+                                preview: __nami_resource_new_int(res_id!("app.string.setting_icon_pack_preview"), res_type!("app.string.setting_icon_pack_preview"), res_params!("app.string.setting_icon_pack_preview", self.app.icon_packs.length())),
+                                has_preview: true,
+                                collapsed: self.icon_packs_collapsed,
+                                on_click: || { self.icon_packs_collapsed = !self.icon_packs_collapsed; }) { };
+                        };
+                        if !self.icon_packs_collapsed {
+                            for i in items_from(|| self.app.icon_packs.length()) {
+                                ListItem() {
+                                    SettingIconPack(title: __nami_text_resource(self.icon_pack_title(i)), description: self.icon_pack_desc(i),
+                                        checked: self.app.icon_packs[i].is_default,
+                                        on_apply: || { self.apply_icon_pack(i); },
+                                        on_remove: || { self.remove_icon_pack(i); }) { };
+                                };
+                            };
+                            if self.app.icon_packs.length() < const_max_icon_pack_num() {
+                                ListItem() {
+                                    Button(on_click: || { self.import_icon_pack(); }, padding: 8, width: pct(100),
+                                        background: tone_surface()) {
+                                        Text(font_size: 14) { self.t_setting_icon_pack_add_button() };
+                                    };
+                                };
+                            };
+                        };
+
+                        // ── Security ────────────────────────────────────────────────────────────────
+                        ListItem() { SettingGroupHeader(name: self.t_section_title_security()) { }; };
+                        ListItem() {
+                            SettingLink(title: self.t_setting_setup_password(),
+                                description: self.t_setting_setup_password_hint(),
+                                has_description: true,
+                                preview: if self.app.master_key_available { self.t_setting_password_confirmed() } else { "" },
+                                has_preview: true,
+                                on_click: || { self.handle_setup_password(); }) { };
+                        };
+                        if self.app.master_key_available {
+                            ListItem() {
+                                SettingSelect(title: self.t_setting_password_reminder_title(),
+                                    description: self.t_setting_password_reminder_desc(),
+                                    has_description: true,
+                                    entries: const_reminder_labels(), values: const_password_reminder_periods(),
+                                    selected: self.app.settings.password_reminder_period,
+                                    on_select: |value: Str| { self.set_str("PasswordReminderPeriod", value); }) { };
+                            };
+                            ListItem() {
+                                SettingToggle(title: self.t_setting_enable_screen_security_title(),
+                                    description: self.t_setting_enable_screen_security_desc(),
+                                    has_description: true,
+                                    checked: self.app.settings.enable_screen_security,
+                                    on_change: |on: Bool| { self.set_bool("EnableScreenSecurity", on); }) { };
+                            };
+                        };
+                        ListItem() {
+                            SettingToggle(title: self.t_setting_enable_biometric_unlock(),
+                                description: self.t_setting_biometric_unlock_hint(),
+                                has_description: true,
+                                disabled: !self.app.atl1_available,
+                                checked: self.app.settings.enable_biometric_unlock,
+                                on_change: |on: Bool| { self.set_bool("EnableBiometricUnlock", on); }) { };
+                        };
+                        if self.app.settings.enable_biometric_unlock {
+                            ListItem() {
+                                SettingSelect(title: self.t_setting_auth_priority(),
+                                    entries: if self.app.settings.enable_biometric_auth { const_priority2_labels() } else { const_priority_labels() },
+                                    values: if self.app.settings.enable_biometric_auth { ["face", "touch"] } else { const_auth_type_priorities() },
+                                    selected: self.app.settings.auth_type_priority,
+                                    on_select: |value: Str| { self.set_str("AuthTypePriority", value); }) { };
+                            };
+                        };
+
+                        // ── Import & Export ─────────────────────────────────────────────────────────
+                        ListItem() { SettingGroupHeader(name: self.t_section_title_import_export()) { }; };
+                        ListItem() {
+                            SettingToggle(title: self.t_setting_enable_backup_reminder_title(),
+                                description: self.t_setting_enable_backup_reminder_desc(),
+                                has_description: true,
+                                disabled: !self.app.master_key_available,
+                                checked: self.app.settings.enable_backup_reminder,
+                                on_change: |on: Bool| { self.set_bool("EnableBackupReminder", on); }) { };
+                        };
+                        ListItem() {
+                            SettingLink(title: self.t_setting_import_from_file(),
+                                on_click: || { self.import_select_shown = true; }) { };
+                        };
+                        ListItem() {
+                            SettingLink(title: self.t_setting_export_to_file(),
+                                disabled: !self.app.master_key_available,
+                                preview: if self.app.master_key_available { "" } else { self.t_setting_setup_master_key_hint() },
+                                has_preview: true,
+                                on_click: || { if self.app.master_key_available { self.export_select_shown = true; } }) { };
+                        };
+
+                        // ── About ───────────────────────────────────────────────────────────────────
+                        ListItem() { SettingGroupHeader(name: self.t_section_title_about()) { }; };
+                        ListItem() {
+                            SettingInfo(title: self.t_setting_about_version(),
+                                description: i18n!("app.string.setting_about_information", "0.2.5 (2005)", "粤ICP备2024321498号"),
+                                click_to_copy: "",
+                                on_copy: |text: Str| { clipboard_set_text(&text); Toast(self.t_prompt_icp_number_copied()); }) { };
+                        };
+                        ListItem() {
+                            SettingInfo(title: self.t_setting_official_website(),
+                                description: __nami_text_resource(const_official_website()), click_to_copy: const_official_website(),
+                                on_copy: |text: Str| { clipboard_set_text(&text); Toast(self.t_prompt_website_copied()); }) { };
+                        };
+                        ListItem() {
+                            SettingInfo(title: self.t_setting_feedback(),
+                                description: __nami_text_resource(const_feedback_website()), click_to_copy: const_feedback_website(),
+                                on_copy: |text: Str| { clipboard_set_text(&text); Toast(self.t_prompt_website_copied()); }) { };
+                        };
+                };
+                };
+            };
+            if self.new_password_shown {
+                NewPasswordInputDialog(title: self.t_setting_setup_password_title(),
+                    warning: self.t_setting_setup_password_warning(),
+                    cancel: || { self.new_password_shown = false; },
+                    confirm: |password: Str| { self.on_new_password(password); }) { };
+            };
+            if self.change_password_shown {
+                ChangePasswordInputDialog(title: self.t_setting_change_password_title(),
+                    warning: self.t_setting_setup_password_warning(),
+                    cancel: || { self.change_password_shown = false; },
+                    confirm: |old_password: Str, new_password: Str| { self.on_change_password(old_password, new_password); }) { };
+            };
+            if self.password_dialog_shown {
+                PasswordInputDialog(title: self.password_dialog_title, usage: self.password_dialog_usage,
+                    optional: self.password_dialog_optional, option_text: self.password_dialog_option,
+                    has_option: self.password_dialog_has_option,
+                    cancel: || { self.password_dialog_shown = false; },
+                    confirm: |password: Str, checked: Bool| { self.on_password_dialog(password, checked); }) { };
+            };
+            if self.import_select_shown {
+                CustomSelectDialog(title: self.t_setting_import_file_title(),
+                    entries: const_importer_types(), descriptions: const_importer_descriptions(),
+                    cancel: || { self.import_select_shown = false; },
+                    confirm: |value: Str| { self.on_import_type(value); }) { };
+            };
+            if self.export_select_shown {
+                CustomSelectDialog(title: self.t_setting_export_file_title(),
+                    entries: const_importer_types(), descriptions: const_importer_descriptions(),
+                    cancel: || { self.export_select_shown = false; },
+                    confirm: |value: Str| { self.on_export_type(value); }) { };
+            };
+        };
+    }
+
+    fn t_settings_page_title(self) -> Resource { return st_settings_page_title(); }
+    fn t_section_title_general(self) -> Resource { return st_section_title_general(); }
+    fn t_setting_enable_manual_input_title(self) -> Resource { return st_setting_enable_manual_input_title(); }
+    fn t_setting_enable_manual_input_desc(self) -> Resource { return st_setting_enable_manual_input_desc(); }
+    fn t_setting_enable_double_click_copy_title(self) -> Resource { return st_setting_enable_double_click_copy_title(); }
+    fn t_setting_enable_double_click_copy_desc(self) -> Resource { return st_setting_enable_double_click_copy_desc(); }
+    fn t_setting_enable_add_token_no_confirmation(self) -> Resource { return st_setting_enable_add_token_no_confirmation(); }
+    fn t_setting_enable_add_token_no_confirmation_desc(self) -> Resource { return st_setting_enable_add_token_no_confirmation_desc(); }
+    fn t_setting_preview_next_token_title(self) -> Resource { return st_setting_preview_next_token_title(); }
+    fn t_setting_preview_next_token_desc(self) -> Resource { return st_setting_preview_next_token_desc(); }
+    fn t_section_title_outlook(self) -> Resource { return st_section_title_outlook(); }
+    fn t_setting_language(self) -> Resource { return st_setting_language(); }
+    fn t_setting_dark_mode_title(self) -> Resource { return st_setting_dark_mode_title(); }
+    fn t_setting_view_mode_title(self) -> Resource { return st_setting_view_mode_title(); }
+    fn t_setting_digit_group_title(self) -> Resource { return st_setting_digit_group_title(); }
+    fn t_setting_show_account_name(self) -> Resource { return st_setting_show_account_name(); }
+    fn t_section_title_icons(self) -> Resource { return st_section_title_icons(); }
+    fn t_setting_show_issuer_icons(self) -> Resource { return st_setting_show_issuer_icons(); }
+    fn t_setting_icon_pack_title(self) -> Resource { return st_setting_icon_pack_title(); }
+    fn t_setting_icon_pack_desc(self) -> Resource { return st_setting_icon_pack_desc(); }
+    fn t_setting_icon_pack_add_button(self) -> Resource { return st_setting_icon_pack_add_button(); }
+    fn t_section_title_security(self) -> Resource { return st_section_title_security(); }
+    fn t_setting_setup_password(self) -> Resource { return st_setting_setup_password(); }
+    fn t_setting_setup_password_hint(self) -> Resource { return st_setting_setup_password_hint(); }
+    fn t_setting_password_confirmed(self) -> Resource { return st_setting_password_confirmed(); }
+    fn t_setting_password_reminder_title(self) -> Resource { return st_setting_password_reminder_title(); }
+    fn t_setting_password_reminder_desc(self) -> Resource { return st_setting_password_reminder_desc(); }
+    fn t_setting_enable_screen_security_title(self) -> Resource { return st_setting_enable_screen_security_title(); }
+    fn t_setting_enable_screen_security_desc(self) -> Resource { return st_setting_enable_screen_security_desc(); }
+    fn t_setting_enable_biometric_unlock(self) -> Resource { return st_setting_enable_biometric_unlock(); }
+    fn t_setting_biometric_unlock_hint(self) -> Resource { return st_setting_biometric_unlock_hint(); }
+    fn t_setting_auth_priority(self) -> Resource { return st_setting_auth_priority(); }
+    fn t_section_title_import_export(self) -> Resource { return st_section_title_import_export(); }
+    fn t_setting_enable_backup_reminder_title(self) -> Resource { return st_setting_enable_backup_reminder_title(); }
+    fn t_setting_enable_backup_reminder_desc(self) -> Resource { return st_setting_enable_backup_reminder_desc(); }
+    fn t_setting_import_from_file(self) -> Resource { return st_setting_import_from_file(); }
+    fn t_setting_export_to_file(self) -> Resource { return st_setting_export_to_file(); }
+    fn t_setting_setup_master_key_hint(self) -> Resource { return st_setting_setup_master_key_hint(); }
+    fn t_section_title_about(self) -> Resource { return st_section_title_about(); }
+    fn t_setting_about_version(self) -> Resource { return st_setting_about_version(); }
+    fn t_prompt_icp_number_copied(self) -> Resource { return st_prompt_icp_number_copied(); }
+    fn t_setting_official_website(self) -> Resource { return st_setting_official_website(); }
+    fn t_prompt_website_copied(self) -> Resource { return st_prompt_website_copied(); }
+    fn t_setting_feedback(self) -> Resource { return st_setting_feedback(); }
+    fn t_setting_setup_password_title(self) -> Resource { return st_setting_setup_password_title(); }
+    fn t_setting_setup_password_warning(self) -> Resource { return st_setting_setup_password_warning(); }
+    fn t_setting_change_password_title(self) -> Resource { return st_setting_change_password_title(); }
+    fn t_setting_import_file_title(self) -> Resource { return st_setting_import_file_title(); }
+    fn t_setting_export_file_title(self) -> Resource { return st_setting_export_file_title(); }
+
+
+
+    // ── settings writes ─────────────────────────────────────────────────────────────────
+
+    fn set_bool(self, key: &Str, on: Bool) {
+        let mut st = self.app;
+        vault_set_setting_bool(&mut st, key, on);
+        self.app = st;
+        if key == "EnableBiometricUnlock" && !on {
+            self.app.atl = auth_empty_result();
+        }
+        self.persist();
+    }
+
+    fn set_str(self, key: &Str, value: &Str) {
+        let mut st = self.app;
+        vault_set_setting(&mut st, key, value);
+        self.app = st;
+        self.persist();
+    }
+
+    fn persist(self) {
+        match vault_save(&self.app) {
+            Ok(_) => { },
+            Err(e) => { Toast("E_SAVE: " + e); },
+        }
+    }
+
+    fn reload(self) {
+        match vault_load() {
+            Ok(state) => { self.app = state; },
+            Err(_) => { },
+        }
+        self.app.atl1_available = auth_atl1_available();
+        self.app.atl3_available = auth_atl3_available();
+    }
+
+    // ── password ────────────────────────────────────────────────────────────────────────
+
+    fn handle_setup_password(self) {
+        if !self.app.master_key_available {
+            self.new_password_shown = true;
+        } else {
+            self.change_password_shown = true;
+        }
+    }
+
+    fn on_new_password(self, password: Str) {
+        self.new_password_shown = false;
+        self.create_master_key(password);
+    }
+
+    // First setup: derive one PBKDF2 material and import it twice (ENCRYPT under master-key,
+    // DECRYPT under dec-master-key). Any failure removes what was imported, the state is
+    // only saved once both keys exist, and every existing plaintext secret is sealed first.
+    async fn create_master_key(self, password: Str) {
+        // Drop stale bootstrap aliases from an interrupted earlier attempt.
+        await auth_delete_key("dec-master-key", "DECRYPT");
+        await auth_delete_key("master-key", "ENCRYPT");
+        let enc = match await auth_generate_master_key_v2("master-key", password, "ENCRYPT", "", Some(model_pbkdf2_material())) {
+            Ok(key) => key,
+            Err(e) => { Toast(e); return; },
+        };
+        let dec = match await auth_generate_master_key_v2("dec-master-key", password, "DECRYPT", "", Some(enc.secret)) {
+            Ok(key) => key,
+            Err(e) => {
+                await auth_delete_key("master-key", "ENCRYPT");
+                Toast(e);
+                return;
+            },
+        };
+        let mut st = self.app;
+        let mut migrated = 0;
+        let mut failed = 0;
+        let mut i = 0;
+        while i < st.secrets.length() {
+            if !st.secrets[i].encrypted && st.secrets[i].secret != "" {
+                let key_alias = st.secrets[i].key_alias;
+                let plain = st.secrets[i].secret;
+                match await auth_seal_secret(&enc, "", &plain) {
+                    Ok(sealed) => {
+                        let mut record = sealed;
+                        record.key_alias = key_alias;
+                        st.secrets[i] = record;
+                        migrated += 1;
+                    },
+                    Err(_) => { failed += 1; },
+                }
+            }
+            i += 1;
+        }
+        st.master_key = enc;
+        st.dec_master_key = dec;
+        st.master_key_available = true;
+        st.dec_key_required = false;
+        st.password_challenge_time = int_div(now_ms(), 1000);
+        match vault_save(&st) {
+            Ok(_) => { self.app = st; },
+            Err(e) => {
+                // Best effort: restore the old state on disk before discarding the new keys.
+                match vault_save(&self.app) {
+                    Ok(_) => { },
+                    Err(_) => { },
+                }
+                await auth_delete_key("dec-master-key", "DECRYPT");
+                await auth_delete_key("master-key", "ENCRYPT");
+                Toast("E_SAVE: " + e);
+                return;
+            },
+        }
+        if failed > 0 {
+            Toast("E_SECRET: " + int_to_str(migrated) + " encrypted, " + int_to_str(failed) + " still plaintext");
+        }
+    }
+
+    fn on_change_password(self, old_password: Str, new_password: Str) {
+        self.change_password_shown = false;
+        self.change_password(old_password, new_password);
+    }
+
+    // Change the master password: verify the old password, open every encrypted secret with
+    // the old dec key, derive fresh keys (new salt) under temporary rotation aliases, re-seal
+    // all non-empty secrets with the new enc key, verify the new key, then persist. The old
+    // keys and old ciphertexts stay intact until the new state is written; new keys are
+    // removed on any failure. Old keys are deleted only after a successful write-back.
+    async fn change_password(self, old_password: Str, new_password: Str) {
+        // auth_validate_password derives through the shared "tmp-key" alias; clear any stale
+        // temporary key from an interrupted validation before each password check.
+        await auth_delete_key("tmp-key", "ENCRYPT");
+        await auth_delete_key("tmp-key", "DECRYPT");
+        match await auth_validate_password(&self.app.master_key, &old_password, now_ms()) {
+            Ok(valid) => {
+                if !valid {
+                    Toast(i18n!("app.string.setting_input_wrong_password"));
+                    return;
+                }
+            },
+            Err(_) => { Toast(i18n!("app.string.setting_input_wrong_password")); return; },
+        }
+        let old_enc_alias = self.app.master_key.key_alias;
+        let old_dec_alias = self.app.dec_master_key.key_alias;
+        let stamp = ie_random_uuid();
+        let new_enc_alias = "master-key-" + stamp;
+        let new_dec_alias = "dec-master-key-" + stamp;
+        let new_enc = match await auth_generate_master_key_v2(&new_enc_alias, &new_password, "ENCRYPT", "", Some(model_pbkdf2_material())) {
+            Ok(key) => key,
+            Err(e) => { Toast(e); return; },
+        };
+        let new_dec = match await auth_generate_master_key_v2(&new_dec_alias, &new_password, "DECRYPT", "", Some(new_enc.secret)) {
+            Ok(key) => key,
+            Err(e) => {
+                await auth_delete_key(&new_enc_alias, "ENCRYPT");
+                Toast(e);
+                return;
+            },
+        };
+        let new_secrets = match await vault_rekey_secrets(&self.app.secrets, &self.app.dec_master_key,
+                &self.app.atl.auth_level, &self.app.atl.auth_token, &new_enc) {
+            Ok(v) => v,
+            Err(e) => {
+                await auth_delete_key(&new_dec_alias, "DECRYPT");
+                await auth_delete_key(&new_enc_alias, "ENCRYPT");
+                Toast("E_PASSWORD: " + e);
+                return;
+            },
+        };
+        // The new key must answer the new password and must reject the old one.
+        let mut verified = true;
+        match await auth_validate_password(&new_enc, &new_password, now_ms()) {
+            Ok(valid) => { if !valid { verified = false; } },
+            Err(_) => { verified = false; },
+        }
+        if verified {
+            await auth_delete_key("tmp-key", "ENCRYPT");
+            await auth_delete_key("tmp-key", "DECRYPT");
+            match await auth_validate_password(&new_enc, &old_password, now_ms()) {
+                Ok(valid) => { if valid { verified = false; } },
+                Err(_) => { verified = false; },
+            }
+        }
+        if !verified {
+            await auth_delete_key(&new_dec_alias, "DECRYPT");
+            await auth_delete_key(&new_enc_alias, "ENCRYPT");
+            Toast("E_PASSWORD: password rotation verification failed");
+            return;
+        }
+        let mut st = self.app;
+        st.master_key = new_enc;
+        st.dec_master_key = new_dec;
+        st.master_key_available = true;
+        st.dec_key_required = false;
+        st.password_challenge_time = int_div(now_ms(), 1000);
+        st.secrets = new_secrets;
+        match vault_save(&st) {
+            Ok(_) => { },
+            Err(e) => {
+                // Best effort: old keys still exist, so rewriting the old state restores disk.
+                match vault_save(&self.app) {
+                    Ok(_) => { },
+                    Err(_) => { },
+                }
+                await auth_delete_key(&new_dec_alias, "DECRYPT");
+                await auth_delete_key(&new_enc_alias, "ENCRYPT");
+                Toast("E_SAVE: " + e);
+                return;
+            },
+        }
+        self.app = st;
+        let mut cleanup_ok = true;
+        if old_dec_alias != "" {
+            let removed = await auth_delete_key(&old_dec_alias, "DECRYPT");
+            if !removed {
+                cleanup_ok = false;
+            }
+        }
+        if old_enc_alias != "" {
+            let removed = await auth_delete_key(&old_enc_alias, "ENCRYPT");
+            if !removed {
+                cleanup_ok = false;
+            }
+        }
+        if cleanup_ok {
+            Toast(i18n!("app.string.setting_password_changed"));
+        } else {
+            Toast("E_PASSWORD: password changed but old key cleanup failed");
+        }
+    }
+
+    fn on_password_dialog(self, password: Str, checked: Bool) {
+        self.password_dialog_shown = false;
+        if self.pending_import_type != "" {
+            self.run_import(self.pending_import_type, self.pending_import_uri, password, checked);
+        } else if self.pending_export_uri != "" {
+            self.run_export(self.pending_export_type, self.pending_export_uri);
+        }
+    }
+
+    // ── import / export ────────────────────────────────────────────────────────────────
+
+    fn on_import_type(self, value: Str) {
+        self.import_select_shown = false;
+        self.pending_import_type = value;
+        pick_document(const_importer_formats(&value), |uri: Str| { self.on_import_uri(uri); });
+    }
+
+    fn on_import_uri(self, uri: Str) {
+        self.pending_import_uri = uri;
+        self.password_dialog_shown = true;
+        self.password_dialog_title = i18n!("app.string.setting_setup_password_title");
+        self.password_dialog_usage = i18n!("app.string.password_usage_decrypt_import");
+        self.password_dialog_optional = !const_importer_needs_password(&self.pending_import_type);
+        self.password_dialog_has_option = !self.app.master_key_available;
+        self.password_dialog_option = if self.app.master_key_available { __nami_text_resource("") } else { i18n!("app.string.setting_import_enter_password_option_as_master_key") };
+    }
+
+    async fn run_import(self, kind: Str, uri: Str, password: Str, import_password: Bool) {
+        let mut st = self.app;
+        match await transfer_import_file(&mut st, &kind, &uri, &password, import_password) {
+            Ok(count) => {
+                self.app = st;
+                Toast(__nami_resource_new_int(res_id!("app.string.setting_import_message_success"), res_type!("app.string.setting_import_message_success"), res_params!("app.string.setting_import_message_success", count)));
+                self.persist();
+            },
+            Err(e) => { Toast(i18n!("app.string.setting_import_message_failed_decryption")); },
+        }
+    }
+
+    fn on_export_type(self, value: Str) {
+        self.export_select_shown = false;
+        self.pending_export_type = value;
+        pick_save_document(const_importer_filename(&value), const_importer_formats(&value), |uri: Str| { self.on_export_uri(uri); });
+    }
+
+    fn on_export_uri(self, uri: Str) {
+        self.pending_export_uri = uri;
+        self.pending_import_type = "";
+        self.password_dialog_shown = true;
+        self.password_dialog_title = i18n!("app.string.setting_setup_password_title");
+        self.password_dialog_usage = i18n!("app.string.password_usage_encrypt_export");
+        self.password_dialog_optional = false;
+        self.password_dialog_has_option = false;
+        self.password_dialog_option = __nami_text_resource("");
+    }
+
+    async fn run_export(self, kind: Str, uri: Str) {
+        match await transfer_export_aigis(&self.app, &uri) {
+            Ok(_) => { Toast(i18n!("app.string.setting_export_message_success", uri)); },
+            Err(_) => { Toast(i18n!("app.string.setting_export_message_failed")); },
+        }
+        self.pending_export_uri = "";
+    }
+
+    // ── icon packs ─────────────────────────────────────────────────────────────────────
+
+    fn import_icon_pack(self) {
+        pick_document([".zip"], |uri: Str| { self.on_icon_pack_uri(uri); });
+    }
+
+    async fn on_icon_pack_uri(self, uri: Str) {
+        let mut st = self.app;
+        match await transfer_import_icon_pack(&mut st, &uri) {
+            Ok(_) => { self.app = st; Toast(i18n!("app.string.setting_icon_pack_success")); self.persist(); },
+            Err(_) => { Toast(i18n!("app.string.setting_icon_pack_fail_common")); },
+        }
+    }
+
+    fn apply_icon_pack(self, index: Int) {
+        if index >= 0 && index < self.app.icon_packs.length() {
+            let mut st = self.app;
+            let uuid = st.icon_packs[index].uuid;
+            transfer_apply_icon_pack(&mut st, &uuid, false);
+            self.app = st;
+            self.persist();
+        }
+    }
+
+    fn remove_icon_pack(self, index: Int) {
+        if index >= 0 && index < self.app.icon_packs.length() {
+            let mut st = self.app;
+            let uuid = st.icon_packs[index].uuid;
+            transfer_remove_icon_pack(&mut st, &uuid);
+            self.app = st;
+            self.persist();
+        }
+    }
+
+    fn icon_pack_title(self, index: Int) -> Str {
+        let pack = self.app.icon_packs[index];
+        return pack.name + " (v" + pack.version + ")";
+    }
+
+    fn icon_pack_desc(self, index: Int) -> Resource {
+        return __nami_resource_new_int(res_id!("app.string.setting_icon_pack_num_icons"), res_type!("app.string.setting_icon_pack_num_icons"), res_params!("app.string.setting_icon_pack_num_icons", self.app.icon_packs[index].icons));
+    }
+
+    fn atl_valid(self) -> Bool {
+        return auth_validate(&self.app.atl, now_ms());
+    }
+
+    fn on_unlocked(self, result: AtlAuthResult) {
+        self.app.atl = result;
+    }
+}
+
+fn st_settings_page_title() -> Resource { return i18n!("app.string.settings_page_title"); }
+fn st_section_title_general() -> Resource { return i18n!("app.string.section_title_general"); }
+fn st_setting_enable_manual_input_title() -> Resource { return i18n!("app.string.setting_enable_manual_input_title"); }
+fn st_setting_enable_manual_input_desc() -> Resource { return i18n!("app.string.setting_enable_manual_input_desc"); }
+fn st_setting_enable_double_click_copy_title() -> Resource { return i18n!("app.string.setting_enable_double_click_copy_title"); }
+fn st_setting_enable_double_click_copy_desc() -> Resource { return i18n!("app.string.setting_enable_double_click_copy_desc"); }
+fn st_setting_enable_add_token_no_confirmation() -> Resource { return i18n!("app.string.setting_enable_add_token_no_confirmation"); }
+fn st_setting_enable_add_token_no_confirmation_desc() -> Resource { return i18n!("app.string.setting_enable_add_token_no_confirmation_desc"); }
+fn st_setting_preview_next_token_title() -> Resource { return i18n!("app.string.setting_preview_next_token_title"); }
+fn st_setting_preview_next_token_desc() -> Resource { return i18n!("app.string.setting_preview_next_token_desc"); }
+fn st_section_title_outlook() -> Resource { return i18n!("app.string.section_title_outlook"); }
+fn st_setting_language() -> Resource { return i18n!("app.string.setting_language"); }
+fn st_setting_dark_mode_title() -> Resource { return i18n!("app.string.setting_dark_mode_title"); }
+fn st_setting_view_mode_title() -> Resource { return i18n!("app.string.setting_view_mode_title"); }
+fn st_setting_digit_group_title() -> Resource { return i18n!("app.string.setting_digit_group_title"); }
+fn st_setting_show_account_name() -> Resource { return i18n!("app.string.setting_show_account_name"); }
+fn st_section_title_icons() -> Resource { return i18n!("app.string.section_title_icons"); }
+fn st_setting_show_issuer_icons() -> Resource { return i18n!("app.string.setting_show_issuer_icons"); }
+fn st_setting_icon_pack_title() -> Resource { return i18n!("app.string.setting_icon_pack_title"); }
+fn st_setting_icon_pack_desc() -> Resource { return i18n!("app.string.setting_icon_pack_desc"); }
+fn st_setting_icon_pack_add_button() -> Resource { return i18n!("app.string.setting_icon_pack_add_button"); }
+fn st_section_title_security() -> Resource { return i18n!("app.string.section_title_security"); }
+fn st_setting_setup_password() -> Resource { return i18n!("app.string.setting_setup_password"); }
+fn st_setting_setup_password_hint() -> Resource { return i18n!("app.string.setting_setup_password_hint"); }
+fn st_setting_password_confirmed() -> Resource { return i18n!("app.string.setting_password_confirmed"); }
+fn st_setting_password_reminder_title() -> Resource { return i18n!("app.string.setting_password_reminder_title"); }
+fn st_setting_password_reminder_desc() -> Resource { return i18n!("app.string.setting_password_reminder_desc"); }
+fn st_setting_enable_screen_security_title() -> Resource { return i18n!("app.string.setting_enable_screen_security_title"); }
+fn st_setting_enable_screen_security_desc() -> Resource { return i18n!("app.string.setting_enable_screen_security_desc"); }
+fn st_setting_enable_biometric_unlock() -> Resource { return i18n!("app.string.setting_enable_biometric_unlock"); }
+fn st_setting_biometric_unlock_hint() -> Resource { return i18n!("app.string.setting_biometric_unlock_hint"); }
+fn st_setting_auth_priority() -> Resource { return i18n!("app.string.setting_auth_priority"); }
+fn st_section_title_import_export() -> Resource { return i18n!("app.string.section_title_import_export"); }
+fn st_setting_enable_backup_reminder_title() -> Resource { return i18n!("app.string.setting_enable_backup_reminder_title"); }
+fn st_setting_enable_backup_reminder_desc() -> Resource { return i18n!("app.string.setting_enable_backup_reminder_desc"); }
+fn st_setting_import_from_file() -> Resource { return i18n!("app.string.setting_import_from_file"); }
+fn st_setting_export_to_file() -> Resource { return i18n!("app.string.setting_export_to_file"); }
+fn st_setting_setup_master_key_hint() -> Resource { return i18n!("app.string.setting_setup_master_key_hint"); }
+fn st_section_title_about() -> Resource { return i18n!("app.string.section_title_about"); }
+fn st_setting_about_version() -> Resource { return i18n!("app.string.setting_about_version"); }
+fn st_prompt_icp_number_copied() -> Resource { return i18n!("app.string.prompt_icp_number_copied"); }
+fn st_setting_official_website() -> Resource { return i18n!("app.string.setting_official_website"); }
+fn st_prompt_website_copied() -> Resource { return i18n!("app.string.prompt_website_copied"); }
+fn st_setting_feedback() -> Resource { return i18n!("app.string.setting_feedback"); }
+fn st_setting_setup_password_title() -> Resource { return i18n!("app.string.setting_setup_password_title"); }
+fn st_setting_setup_password_warning() -> Resource { return i18n!("app.string.setting_setup_password_warning"); }
+fn st_setting_change_password_title() -> Resource { return i18n!("app.string.setting_change_password_title"); }
+fn st_setting_import_file_title() -> Resource { return i18n!("app.string.setting_import_file_title"); }
+fn st_setting_export_file_title() -> Resource { return i18n!("app.string.setting_export_file_title"); }

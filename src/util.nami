@@ -1,0 +1,221 @@
+// util.nami — the small format helpers the pages need (rewrite of common/utils.ets bits).
+//
+// What has a home in the crypto/OTP modules stays there: b32/base64, HMAC, URI parsing,
+// verification. This file only has the display and parsing helpers the ETS app kept in
+// common/utils.ets: fuzzy matching, number-to-digits grouping and the export timestamp.
+
+use core::*;
+use std::*;
+
+// The ETS fuzzysearch: needle's code units occur in haystack in order.
+pub fn util_fuzzysearch(needle: &Str, haystack: &Str) -> Bool {
+    let hlen = haystack.length();
+    let nlen = needle.length();
+    if nlen > hlen {
+        return false;
+    }
+    if nlen == hlen {
+        return needle == haystack;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    while i < nlen {
+        let nch = str_code_unit_at(needle, i);
+        let mut found = false;
+        while j < hlen {
+            let unit = str_code_unit_at(haystack, j);
+            j += 1;
+            if unit == nch {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Parse a non-negative decimal integer (the edit page's digits/period/counter fields).
+// Leading '+'/'-' and spaces are not accepted; an empty or malformed string is None.
+pub fn util_parse_nonneg_int(text: &Str) -> Option<Int> {
+    let n = text.length();
+    if n == 0 {
+        return None;
+    }
+    let mut value = 0;
+    let mut i = 0;
+    while i < n {
+        let unit = str_code_unit_at(text, i);
+        if unit < 48 || unit > 57 {
+            return None;
+        }
+        value = value * 10 + (unit - 48);
+        i += 1;
+    }
+    return Some(value);
+}
+
+// Parse the persisted password-challenge clock. Current builds store Unix seconds
+// (at most 10 digits pre-2038); older builds stored epoch milliseconds (13 digits), so
+// a value of 11+ digits drops its last three digits to land on seconds. Empty,
+// malformed, or out-of-range values are None so the caller keeps the default 0.
+pub fn util_parse_challenge_time_sec(text: &Str) -> Option<Int> {
+    let n = text.length();
+    if n == 0 {
+        return None;
+    }
+    let mut i = 0;
+    while i < n {
+        let unit = str_code_unit_at(text, i);
+        if unit < 48 || unit > 57 {
+            return None;
+        }
+        i += 1;
+    }
+    let mut digits = n;
+    if n >= 11 {
+        digits = n - 3;
+    }
+    let mut value = 0;
+    let mut j = 0;
+    while j < digits {
+        let digit = str_code_unit_at(text, j) - 48;
+        if value > 214748364 {
+            return None;
+        }
+        if value * 10 > 2147483647 - digit {
+            return None;
+        }
+        value = value * 10 + digit;
+        j += 1;
+    }
+    return Some(value);
+}
+
+// Group an OTP code for display: "2", "3", "4", "even" (two halves) or "none".
+pub fn util_digit_group(code: &Str, group: &Str, digits: Int) -> Str {
+    let size = util_group_size(group, digits);
+    if size <= 0 {
+        return code;
+    }
+    let mut out = "";
+    let mut i = 0;
+    while i < code.length() {
+        let end = if i + size < code.length() { i + size } else { code.length() };
+        let part = str_slice_units(code, i, end);
+        if i == 0 {
+            out = part;
+        } else {
+            out = out + " " + part;
+        }
+        i += size;
+    }
+    return out;
+}
+
+fn util_group_size(group: &Str, digits: Int) -> Int {
+    if group == "2" {
+        return 2;
+    }
+    if group == "3" {
+        return 3;
+    }
+    if group == "4" {
+        return 4;
+    }
+    if group == "even" {
+        let half = int_div(digits, 2);
+        if half < 1 {
+            return 0;
+        }
+        return half;
+    }
+    return 0;
+}
+
+// "YYYYMMDD-HHMMSS" in UTC, the export filename suffix (the ETS formatDateString).
+pub fn util_format_date(timestamp: Int) -> Str {
+    let seconds = int_div(timestamp, 1000);
+    let days = int_div(seconds, 86400);
+    let time = seconds - days * 86400;
+    let hour = int_div(time, 3600);
+    let minute = int_div(time - hour * 3600, 60);
+    let second = time - hour * 3600 - minute * 60;
+    let date = util_civil_from_days(days);
+    return util_pad(date.year, 4) + util_pad(date.month, 2) + util_pad(date.day, 2)
+        + "-" + util_pad(hour, 2) + util_pad(minute, 2) + util_pad(second, 2);
+}
+
+pub struct UtilDate {
+    pub year: Int,
+    pub month: Int,
+    pub day: Int,
+}
+
+fn util_civil_from_days(days: Int) -> UtilDate {
+    // Howard Hinnant's days-from-civil inverse, for the Unix epoch base.
+    let z = days + 719468;
+    let era = int_div(z - util_floor_mod(z, 146097), 146097);
+    let doe = z - era * 146097;
+    let yoe = int_div(doe - int_div(doe, 1461) + int_div(doe, 36524) - int_div(doe, 146096), 365);
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + int_div(yoe, 4) - int_div(yoe, 100));
+    let mp = int_div(5 * doy + 2, 153);
+    let d = doy - int_div(153 * mp + 2, 5) + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y2 = if m <= 2 { y + 1 } else { y };
+    return UtilDate { year: y2, month: m, day: d };
+}
+
+fn util_floor_mod(value: Int, divisor: Int) -> Int {
+    let r = value % divisor;
+    if r < 0 {
+        return r + divisor;
+    }
+    return r;
+}
+
+fn util_pad(value: Int, width: Int) -> Str {
+    let text = int_to_str(value);
+    let mut out = text;
+    while out.length() < width {
+        out = "0" + out;
+    }
+    return out;
+}
+
+// The "issuer:name" display key the ETS issuerNameToString uses.
+pub fn util_issuer_name(issuer: &Str, name: &Str) -> Str {
+    return issuer + ":" + name;
+}
+
+// Whether the user types their way into the manual add flow (the ETS EnableManualInput).
+pub fn util_is_otpauth_uri(text: &Str) -> Bool {
+    return str_starts_with(text, "otpauth://");
+}
+
+pub fn util_is_migration_uri(text: &Str) -> Bool {
+    return str_starts_with(text, "otpauth-migration://");
+}
+
+
+// Zero-padded decimal, the ETS number pad helper used for the issuer:name _NNNN suffix.
+pub fn util_pad_number(value: Int, width: Int) -> Str {
+    let mut out = int_to_str(value);
+    while out.length() < width {
+        out = "0" + out;
+    }
+    return out;
+}
+
+// Lazy-free string pick: a Text body is a fn() -> Str expression, so a value-position if is
+// not a UI statement the marker can rewrite (M122). Call this instead.
+pub fn util_pick_str(cond: Bool, a: Str, b: Str) -> Str {
+    if cond {
+        return a;
+    }
+    return b;
+}

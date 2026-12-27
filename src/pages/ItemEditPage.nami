@@ -1,0 +1,405 @@
+// pages/ItemEditPage.nami — add / edit one OTP entry (rewrite of pages/ItemEditPage.ets).
+//
+// The page is reached with a route payload: an otpauth:// URI (add: the URI is parsed into
+// the form) or the keyAlias of an existing item (edit: the item and its secret are loaded).
+// Saving builds the otpauth URI from the form, checks the issuer:name collision against the
+// other items and asks before overwriting, exactly as the ETS did before emitting
+// EVENT_UPDATE_ITEM / EVENT_REMOVE_ITEM.
+
+use core::*;
+use util::util_pick_str;
+use std::*;
+use arkui::*;
+use consts::*;
+use model::OtpItem;
+use otp::otp_parse_uri;
+use auth::auth_reveal_secret_text;
+use vault::{AppState, vault_empty_state, vault_load, vault_save, vault_item_index, vault_add_uri,
+    vault_remove_item, vault_ex_issuer_names, vault_find_by_issuer_name, vault_secret_index};
+use components::fields::{LabeledTextInput, LabeledSelect, LabeledUriHolder, IssuerAvatar};
+use pages::QrCodePage::{QrCodePage};
+use theme::*;
+
+const FAKE_SECRET: Str = "0000000000000000";
+
+#[page]
+pub struct ItemEditPage {
+    state app: AppState = vault_empty_state(),
+    state payload: Str = "",
+    state edit_new: Bool = true,
+    state key_alias: Str = "",
+    state issuer: Str = "",
+    state name: Str = "",
+    state note: Str = "",
+    state secret: Str = FAKE_SECRET,
+    state type_index: Int = 0,
+    state hash_index: Int = 0,
+    state digits: Str = "6",
+    state period: Str = "30",
+    state counter: Str = "0",
+    state icon: Str = "",
+    state icon_mime: Str = "",
+    state advance_collapsed: Bool = true,
+    state secret_input_enabled: Bool = true,
+    state save_enabled: Bool = false,
+    state delete_shown: Bool = false,
+    state overwrite_shown: Bool = false,
+    state overwrite_allowed: Bool = false,
+    state overwrite_issuer: Str = "",
+    state overwrite_name: Str = "",
+
+    on page_show() {
+        self.load(route_payload());
+    }
+
+    fn view(self) -> View {
+        Stack(padding: 0, width: pct(100), height: pct(100), background: tone_face()) {
+            Column(gap: 8, padding: 8, width: pct(100), height: pct(100)) {
+                Row(gap: 10, padding: 12, width: pct(100), background: tone_background()) {
+                    Button(on_click: || { back_route(); }, padding: 8, background: tone_transparent()) {
+                        Text(font_size: 22) { "‹" };
+                    };
+                    Text(font_size: 24, font_weight: FontWeight::Bold) {
+                        self.edit_title()
+                    };
+                };
+                Scroll() {
+                    Column(gap: 8, padding: 4, width: pct(100)) {
+                        Column(gap: 4, padding: 0, width: pct(100), align_items: Align::Center) {
+                            if self.icon != "" {
+                                Image(ImageSource::Base64(self.icon, self.icon_mime), width: 64, height: 64, border_radius: 32) { };
+                            } else {
+                                IssuerAvatar(issuer: self.issuer, size: 64, font_size: 36) { };
+                            };
+                            Button(on_click: || { self.upload_icon(); }, padding: 4, background: tone_transparent()) {
+                                Text(font_size: 12, font_color: tone_secondary()) { i18n!("app.string.edit_label_icon") };
+                            };
+                        };
+                        Divider(stroke_width: 1, width: pct(90), color: tone_divider());
+                        LabeledSelect(label: i18n!("app.string.edit_label_icon"), entries: self.icon_entries(),
+                            selected: self.icon_index(),
+                            on_change: |index: Int| { self.on_icon_pick(index); }) { };
+                        LabeledTextInput(label: i18n!("app.string.edit_label_issuer"), text: self.issuer,
+                            on_change: |text: Str| { self.issuer = text; self.save_enabled = true; }) { };
+                        LabeledTextInput(label: i18n!("app.string.edit_label_name"), text: self.name,
+                            on_change: |text: Str| { self.name = text; self.save_enabled = true; }) { };
+                        LabeledTextInput(label: i18n!("app.string.edit_label_note"), text: self.note,
+                            required: false,
+                            on_change: |text: Str| { self.note = text; self.save_enabled = true; }) { };
+                        if self.secret != "" && self.secret != FAKE_SECRET {
+                            LabeledUriHolder(label: i18n!("app.string.edit_label_share"), uri: self.fields_to_uri(),
+                                on_qr: |uri: Str| { push_route_page("pages/QrCodePage", uri, QrCodePage {}); }) { };
+                        };
+                        if !self.edit_new {
+                            Pressable(on_tap: || { self.advance_collapsed = !self.advance_collapsed; },
+                                on_long_press: || { }, enabled: || true, padding: 0) {
+                                Row(gap: 4, padding: 4, width: pct(100)) {
+                                    Text(font_size: 16, font_color: tone_primary()) {
+                                        self.collapse_glyph()
+                                    };
+                                    Text(font_size: 16, font_color: tone_primary()) { i18n!("app.string.edit_advanced_title") };
+                                };
+                            };
+                        };
+                        if !self.advance_collapsed {
+                            Column(gap: 8, padding: 0, width: pct(100)) {
+                                LabeledSelect(label: i18n!("app.string.edit_label_type"), entries: const_type_labels(),
+                                    selected: self.type_index, on_change: |index: Int| { self.type_index = index; self.save_enabled = true; }) { };
+                                LabeledTextInput(label: i18n!("app.string.edit_label_secret"), text: self.secret,
+                                    input_type: InputType::Password, input_enabled: self.secret_input_enabled,
+                                    on_change: |text: Str| { self.secret = text; self.save_enabled = true; }) { };
+                                LabeledSelect(label: i18n!("app.string.edit_label_hash_function"), entries: const_hash_labels(),
+                                    selected: self.hash_index, on_change: |index: Int| { self.hash_index = index; self.save_enabled = true; }) { };
+                                LabeledTextInput(label: i18n!("app.string.edit_label_digits"), text: self.digits,
+                                    input_type: InputType::Number,
+                                    on_change: |text: Str| { self.digits = text; self.save_enabled = true; }) { };
+                                if self.type_index == 0 {
+                                    LabeledTextInput(label: i18n!("app.string.edit_label_period"), text: self.period,
+                                        input_type: InputType::Number,
+                                        on_change: |text: Str| { self.period = text; self.save_enabled = true; }) { };
+                                } else {
+                                    LabeledTextInput(label: i18n!("app.string.edit_label_counter"), text: self.counter,
+                                        input_type: InputType::Number,
+                                        on_change: |text: Str| { self.counter = text; self.save_enabled = true; }) { };
+                                };
+                            };
+                        };
+                    };
+                };
+                Row(gap: 10, padding: 8, width: pct(100)) {
+                    if !self.edit_new {
+                        Button(on_click: || { self.delete_shown = true; }, padding: 10, width: pct(30),
+                            background: tone_surface()) {
+                            Text(font_size: 16, font_color: tone_warn()) { i18n!("app.string.button_text_delete") };
+                        };
+                    };
+                    Button(on_click: || { self.request_update(); }, padding: 10,
+                        width: if self.edit_new { pct(100) } else { pct(70) },
+                        enabled: self.save_enabled) {
+                        Text(font_size: 16) { i18n!("app.string.button_text_save") };
+                    };
+                };
+            };
+            if self.delete_shown {
+                Column(gap: 12, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+                    Text(font_size: 20, font_weight: FontWeight::Medium) { i18n!("app.string.delete_title") };
+                    Text(font_size: 14, font_color: tone_secondary()) { i18n!("app.string.delete_hint", self.issuer + ":" + self.name) };
+                    Row(gap: 10, padding: 8, width: pct(90)) {
+                        Button(on_click: || { self.delete_shown = false; }, padding: 8, width: pct(45), background: tone_surface()) {
+                            Text(font_size: 16) { i18n!("app.string.button_text_cancel") };
+                        };
+                        Button(on_click: || { self.on_delete(); }, padding: 8, width: pct(55), enabled: self.overwrite_allowed || !self.overwrite_shown) {
+                            Text(font_size: 16) { i18n!("app.string.button_text_ok") };
+                        };
+                    };
+                };
+            };
+            if self.overwrite_shown {
+                Column(gap: 12, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+                    Text(font_size: 20, font_weight: FontWeight::Medium) { i18n!("app.string.overwrite_title") };
+                    Text(font_size: 14, font_color: tone_secondary()) { self.overwrite_message() };
+                    Row(gap: 10, padding: 8, width: pct(90)) {
+                        Button(on_click: || { self.overwrite_shown = false; }, padding: 8, width: pct(45), background: tone_surface()) {
+                            Text(font_size: 16) { i18n!("app.string.button_text_cancel") };
+                        };
+                        Button(on_click: || { self.overwrite_shown = false; self.commit_update(true); }, padding: 8, width: pct(55), enabled: self.overwrite_allowed || !self.overwrite_shown) {
+                            Text(font_size: 16) { i18n!("app.string.button_text_ok") };
+                        };
+                    };
+                };
+            };
+        };
+    }
+
+
+    fn overwrite_message(self) -> Resource {
+        if self.overwrite_allowed {
+            return i18n!("app.string.overwrite_hint", self.overwrite_issuer + ":" + self.overwrite_name);
+        }
+        return i18n!("app.string.overwrite_fail_hint", self.overwrite_issuer + ":" + self.overwrite_name);
+    }
+
+    // ── loading ────────────────────────────────────────────────────────────────────────
+
+    async fn load(self, payload: Str) {
+        match vault_load() {
+            Ok(state) => { self.app = state; },
+            Err(_) => { },
+        }
+        self.payload = payload;
+        if str_starts_with(&payload, "otpauth://") {
+            self.edit_new = true;
+            self.fill_from_uri(payload);
+            return;
+        }
+        self.edit_new = false;
+        self.key_alias = payload;
+        let index = vault_item_index(&self.app, &payload);
+        if index < 0 {
+            return;
+        }
+        let item = self.app.items[index];
+        self.issuer = item.schema.issuer;
+        self.name = item.schema.name;
+        self.note = item.schema.note;
+        self.digits = int_to_str(item.schema.digits);
+        self.period = int_to_str(item.schema.period);
+        self.counter = int_to_str(item.schema.counter);
+        let types = const_types();
+        let hashes = const_hashes();
+        self.type_index = opt_int_unwrap_or(list_str_index_of(&types, &item.schema.kind), -1);
+        if self.type_index < 0 { self.type_index = 0; }
+        self.hash_index = opt_int_unwrap_or(list_str_index_of(&hashes, &item.schema.algorithm), -1);
+        if self.hash_index < 0 { self.hash_index = 0; }
+        self.icon = item.icon;
+        self.icon_mime = item.icon_mime;
+        self.secret_input_enabled = false;
+        self.advance_collapsed = true;
+        self.save_enabled = false;
+        let si = vault_secret_index(&self.app, &payload);
+        if si >= 0 {
+            let record = self.app.secrets[si];
+            match await auth_reveal_secret_text(&self.app.dec_master_key, &self.app.atl.auth_level,
+                    &self.app.atl.auth_token, &record) {
+                Ok(text) => { self.secret = text; },
+                Err(e) => { Toast("E_EDIT: " + e); },
+            }
+        }
+    }
+
+    fn fill_from_uri(self, uri: Str) {
+        match otp_parse_uri(uri) {
+            Ok(schema) => {
+                self.issuer = schema.issuer;
+                self.name = schema.name;
+                self.note = schema.note;
+                self.secret = schema.secret;
+                self.digits = int_to_str(schema.digits);
+                self.period = int_to_str(schema.period);
+                self.counter = int_to_str(schema.counter);
+                let types = const_types();
+                let hashes = const_hashes();
+                self.type_index = opt_int_unwrap_or(list_str_index_of(&types, &schema.kind), -1);
+                if self.type_index < 0 { self.type_index = 0; }
+                self.hash_index = opt_int_unwrap_or(list_str_index_of(&hashes, &schema.algorithm), -1);
+                if self.hash_index < 0 { self.hash_index = 0; }
+            },
+            Err(_) => { },
+        }
+        self.advance_collapsed = false;
+        self.save_enabled = true;
+    }
+
+    // ── the URI the form describes (the ETS fieldsToUri) ──────────────────────────────
+
+    fn fields_to_uri(self) -> Str {
+        let secret = if self.secret == FAKE_SECRET { "" } else { self.secret };
+        let types = const_types();
+        let kind = str_to_lower_ascii(&types[self.type_index]);
+        let raw_label = self.issuer + ":" + self.name;
+        let label = encode_uri_component(&raw_label);
+        let algorithm = const_hashes()[self.hash_index];
+        let digits = int_to_str(parse_int_or(&self.digits, 0));
+        let period = int_to_str(parse_int_or(&self.period, 0));
+        let counter = int_to_str(parse_int_or(&self.counter, 0));
+        let trimmed_note = str_trim(&self.note);
+        let note = encode_uri_component(&trimmed_note);
+        return "otpauth://" + kind + "/" + label + "?algorithm=" + algorithm
+            + "&digits=" + digits + "&counter=" + counter + "&period=" + period
+            + "&secret=" + secret + "&issuer=" + encode_uri_component(&self.issuer) + "&note=" + note;
+    }
+
+    // ── saving / deleting ─────────────────────────────────────────────────────────────
+
+    fn request_update(self) {
+        if self.issuer == "" || self.name == "" || self.digits == "" || self.period == "" || self.counter == "" {
+            Toast(i18n!("app.string.error_required_missing_check"));
+            return;
+        }
+        if self.edit_new && (self.secret == "" || self.secret == FAKE_SECRET) {
+            Toast(i18n!("app.string.error_required_missing_check"));
+            return;
+        }
+        match vault_find_by_issuer_name(&self.app, &self.issuer, &self.name) {
+            Some(existing) => {
+                if existing.key_alias != self.key_alias {
+                    self.overwrite_shown = true;
+                    self.overwrite_allowed = self.edit_new;
+                    self.overwrite_issuer = existing.schema.issuer;
+                    self.overwrite_name = existing.schema.name;
+                    return;
+                }
+            },
+            None => { },
+        }
+        self.commit_update(false);
+    }
+
+    async fn commit_update(self, overwrite: Bool) {
+        let uri = self.fields_to_uri();
+        let mut target = if self.edit_new || overwrite { "" } else { self.key_alias };
+        if overwrite {
+            match vault_find_by_issuer_name(&self.app, &self.issuer, &self.name) {
+                Some(existing) => { target = existing.key_alias; },
+                None => { },
+            }
+        }
+        let mut st = self.app;
+        match await vault_add_uri(&mut st, &uri, target) {
+            Ok(alias) => {
+                let index = vault_item_index(&st, &alias);
+                if index >= 0 {
+                    st.items[index].icon = self.icon;
+                    st.items[index].icon_mime = self.icon_mime;
+                    st.items[index].schema.note = self.note;
+                }
+                self.app = st;
+                self.persist();
+                Toast(i18n!("app.string.button_text_save"));
+                back_route();
+            },
+            Err(e) => { Toast("E_EDIT: " + e); },
+        }
+    }
+
+    fn on_delete(self) {
+        self.delete_shown = false;
+        let mut st = self.app;
+        vault_remove_item(&mut st, &self.key_alias);
+        self.app = st;
+        self.persist();
+        back_route();
+    }
+
+    fn persist(self) {
+        match vault_save(&self.app) {
+            Ok(_) => { },
+            Err(e) => { Toast("E_SAVE: " + e); },
+        }
+    }
+
+    // ── icon ──────────────────────────────────────────────────────────────────────────
+
+    fn icon_entries(self) -> List<Resource> {
+        let labels: List<Resource> = [i18n!("app.string.edit_icon_default")];
+        let mut i = 0;
+        while i < self.app.icon_packs.length() {
+            labels.push(__nami_text_resource(self.app.icon_packs[i].name));
+            i += 1;
+        }
+        return labels;
+    }
+
+    fn icon_index(self) -> Int {
+        return 0;
+    }
+
+    fn on_icon_pick(self, index: Int) {
+        self.save_enabled = true;
+        if index == 0 {
+            self.icon = "";
+            self.icon_mime = "";
+        }
+    }
+
+    fn upload_icon(self) {
+        pick_image(|uri: Str, mime: Str, base64: Str| { self.on_icon_file(uri, mime, base64); });
+    }
+
+    fn on_icon_file(self, uri: Str, mime: Str, base64: Str) {
+        if mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" {
+            Toast(i18n!("app.string.edit_icon_file_not_supported"));
+            return;
+        }
+        if base64.length() >= 5 * 1024 {
+            Toast(i18n!("app.string.edit_icon_file_too_large"));
+            return;
+        }
+        self.icon_mime = mime;
+        self.icon = base64;
+        self.save_enabled = true;
+    }
+
+    fn edit_title(self) -> Resource {
+        if self.edit_new {
+            return i18n!("app.string.ItemEditPage_title");
+        }
+        return i18n!("app.string.ItemEditPage_title");
+    }
+
+    fn collapse_glyph(self) -> Str {
+        return util_pick_str(self.advance_collapsed, "› ", "⌄ ");
+    }
+}
+
+pub fn const_types() -> List<Str> { return ["TOTP", "HOTP", "STEAM"]; }
+pub fn const_type_labels() -> List<Resource> { return [__nami_text_resource("TOTP"), __nami_text_resource("HOTP"), __nami_text_resource("STEAM")]; }
+pub fn const_hashes() -> List<Str> { return ["SHA1", "SHA256", "SHA512"]; }
+pub fn const_hash_labels() -> List<Resource> { return [__nami_text_resource("SHA1"), __nami_text_resource("SHA256"), __nami_text_resource("SHA512")]; }
+
+fn parse_int_or(text: &Str, fallback: Int) -> Int {
+    match str_parse_int(text) {
+        Some(value) => { return value; },
+        None => { return fallback; },
+    }
+}

@@ -1,0 +1,21 @@
+// components/EmptyPage.nami — the "no entries" hint of the empty list.
+
+use core::*;
+use std::*;
+use arkui::*;
+use theme::*;
+
+#[component]
+pub struct EmptyPage {
+    fn view(self) -> View {
+        Column(gap: 12, padding: 24, width: pct(80), align_items: Align::Center, justify_content: Align::Center, layout_weight: 1) {
+            Text(font_size: 72, font_color: tone_secondary()) { "⌕" };
+            Text(font_size: 18, font_weight: FontWeight::Medium, font_color: tone_secondary()) {
+                i18n!("app.string.empty_prompt_title")
+            };
+            Text(font_size: 16, font_color: tone_secondary(), text_align: TextAlign::Center) {
+                i18n!("app.string.empty_prompt_desc")
+            };
+        };
+    }
+}

@@ -1,0 +1,118 @@
+// components/OtpRow.nami — one OTP row of the list: issuer icon, title, masked or revealed
+// code, the time progress bar and the two tap surfaces (tap to reveal/copy, long-press to
+// open the card swiper).
+
+use core::*;
+use std::*;
+use arkui::*;
+use consts::*;
+use util::util_digit_group;
+use model::{OtpItem, model_item_new};
+use otp::otp_schema_default;
+use theme::*;
+use vault::{vault_item_index};
+
+pub struct OtpRowModel {
+    pub item: OtpItem,
+    pub selected: Bool,
+    pub spec: ItemSpec,
+}
+
+#[component]
+pub struct OtpRow {
+    prop item: OtpItem = model_item_new("", otp_schema_default()),
+    prop selected: Str = "",
+    prop tick: Int = 0,
+    prop show_account_name: Str = "always",
+    prop show_issuer_icons: Bool = true,
+    prop group: Str = "3",
+    prop preview_next: Bool = false,
+    prop duplicate_issuer: Bool = false,
+    prop on_tap: fn(OtpItem) = |item: OtpItem| { },
+    prop on_long_press: fn(OtpItem) = |item: OtpItem| { },
+
+    fn view(self) -> View {
+        let compact = "compact";
+        let spec = theme_item_spec(&compact);
+        Pressable(on_tap: || { (self.on_tap)(self.item); },
+            on_long_press: || { (self.on_long_press)(self.item); },
+            enabled: || true, padding: 0) {
+            Stack(padding: 0, width: pct(100), height: vp(spec.item_height)) {
+                Row(gap: 16, padding: 16, width: pct(100), height: pct(100)) {
+                    if self.item.favorite {
+                        Stack(padding: 0, width: 10, height: 24, background: tone_ribbon(), border_radius: 6) { };
+                    };
+                    if self.show_issuer_icons {
+                        if self.item.icon != "" {
+                            Image(ImageSource::Uri(self.item.icon), width: spec.icon_size, height: spec.icon_size,
+                                border_radius: int_div(spec.icon_size, 2), alt: self.item.schema.issuer) { };
+                        } else {
+                            Stack(padding: 0, width: spec.icon_size, height: spec.icon_size,
+                                background: color_rgba(theme_issuer_color(&self.item.schema.issuer)), border_radius: int_div(spec.icon_size, 2)) {
+                                Text(font_size: spec.icon_font_size, font_color: tone_on_accent(), text_align: TextAlign::Center,
+                                    font_weight: FontWeight::Bold) {
+                                    self.initial()
+                                };
+                            };
+                        };
+                    };
+                    Column(gap: 4, padding: 0, width: pct(70), align_items: Align::Start) {
+                        Text(font_size: spec.title_font_size, font_weight: FontWeight::Bold,
+                            font_color: tone_primary(), max_lines: 1, text_overflow: TextOverflow::Ellipsis) {
+                            self.title()
+                        };
+                        if self.selected == self.item.key_alias && self.item.code.code != const_fake_otp_code() {
+                            Text(font_size: spec.code_digits_font_size, font_weight: FontWeight::Medium,
+                                font_color: tone_primary(), letter_spacing: 2) {
+                                self.code_display()
+                            };
+                        } else {
+                            Text(font_size: spec.hidden_digits_font_size, font_color: tone_secondary(), letter_spacing: 5) {
+                                self.hidden_display()
+                            };
+                        };
+                    };
+                };
+                if self.selected == self.item.key_alias && self.item.code.code != const_fake_otp_code() {
+                    let period_ms = self.item.schema.period * 1000;
+                    if period_ms > 0 {
+                        let remaining = period_ms - (now_ms() % period_ms);
+                        Progress(value: remaining, total: period_ms, color: tone_ribbon(),
+                            height: spec.progress_bar_height, width: pct(100)) { };
+                    };
+                };
+                Divider(stroke_width: 1, color: tone_divider());
+            };
+        };
+    }
+
+    fn initial(self) -> Str {
+        if self.item.schema.issuer == "" {
+            return "?";
+        }
+        let first = str_char_at(&self.item.schema.issuer, 0);
+        return str_to_upper_ascii(&first);
+    }
+
+    fn title(self) -> Str {
+        let name_shown = self.show_account_name == "always"
+            || (self.show_account_name == "smart" && self.duplicate_issuer);
+        if name_shown {
+            return self.item.schema.issuer + " (" + self.item.schema.name + ")";
+        }
+        return self.item.schema.issuer;
+    }
+
+    fn hidden_digits(self) -> Str {
+        return str_repeat("⬤", self.item.schema.digits);
+    }
+
+    fn code_display(self) -> Str {
+        return util_digit_group(&self.item.code.code, &self.group, self.item.schema.digits);
+    }
+
+    fn hidden_display(self) -> Str {
+        let hidden = self.hidden_digits();
+        return util_digit_group(&hidden, &self.group, self.item.schema.digits);
+    }
+}

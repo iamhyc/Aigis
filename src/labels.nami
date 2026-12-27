@@ -1,0 +1,98 @@
+// labels.nami — the option label/value tables the settings page binds to its selects.
+//
+// A label is the i18n! string the user sees; the value is the stored setting string the ETS
+// settings wrote (darkMode, viewMode, ...). Keeping both here means a select row binds
+// entries: <labels>, values: <values> and one on_select stores the value.
+
+use core::*;
+use std::*;
+
+pub fn const_language_labels() -> List<Resource> {
+    return [i18n!("app.string.setting_language_system_default"), __nami_text_resource("简体中文"), __nami_text_resource("English")];
+}
+
+pub fn const_dark_mode_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.setting_dark_mode_follow_system"),
+        i18n!("app.string.setting_dark_mode_always_dark"),
+        i18n!("app.string.setting_dark_mode_always_light"),
+    ];
+}
+
+pub fn const_view_mode_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.setting_view_mode_compact"),
+        i18n!("app.string.setting_view_mode_normal"),
+        i18n!("app.string.setting_view_mode_large"),
+    ];
+}
+
+pub fn const_digit_group_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.setting_digit_group_option_2"),
+        i18n!("app.string.setting_digit_group_option_3"),
+        i18n!("app.string.setting_digit_group_option_4"),
+        i18n!("app.string.setting_digit_group_option_even"),
+        i18n!("app.string.setting_digit_group_option_none"),
+    ];
+}
+
+pub fn const_show_account_name_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.setting_show_account_name_option_always"),
+        i18n!("app.string.setting_show_account_name_option_smart"),
+        i18n!("app.string.setting_show_account_name_option_off"),
+    ];
+}
+
+pub fn const_reminder_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.setting_password_reminder_period_never"),
+        i18n!("app.string.setting_password_reminder_period_weekly"),
+        i18n!("app.string.setting_password_reminder_period_biweekly"),
+        i18n!("app.string.setting_password_reminder_period_monthly"),
+        i18n!("app.string.setting_password_reminder_period_quarterly"),
+    ];
+}
+
+pub fn const_priority_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.setting_auth_priority_face_first"),
+        i18n!("app.string.setting_auth_priority_touch_first"),
+        i18n!("app.string.setting_auth_priority_pin_only"),
+    ];
+}
+pub fn const_priority2_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.setting_auth_priority_face_first"),
+        i18n!("app.string.setting_auth_priority_touch_first"),
+    ];
+}
+
+// The importer registry the ETS ImporterRegistry exposed: aigis and aegis.
+pub fn const_importer_types() -> List<Str> { return ["aigis", "aegis"]; }
+pub fn const_importer_descriptions() -> List<Resource> {
+    return [i18n!("app.string.importer_aigis_desc"), i18n!("app.string.importer_aegis_desc")];
+}
+pub fn const_importer_formats(kind: &Str) -> List<Str> {
+    if kind == "aegis" { return [".json"]; }
+    return [".json"];
+}
+pub fn const_importer_needs_password(kind: &Str) -> Bool {
+    return kind != "aegis";
+}
+pub fn const_importer_filename(kind: &Str) -> Str {
+    if kind == "aegis" { return "aegis-export.json"; }
+    return "aigis-export.json";
+}
+
+// The sort-order labels the Index sort dialog shows (the values live in consts::const_sort_orders).
+pub fn const_sort_order_labels() -> List<Resource> {
+    return [
+        i18n!("app.string.item_sort_custom"),
+        i18n!("app.string.item_sort_issuer_name_ascending"),
+        i18n!("app.string.item_sort_issuer_name_descending"),
+        i18n!("app.string.item_sort_account_name_ascending"),
+        i18n!("app.string.item_sort_account_name_descending"),
+    ];
+}

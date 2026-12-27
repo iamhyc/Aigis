@@ -1,0 +1,454 @@
+// pages/Index.nami — the Aigis home page.
+//
+// The one #[page] root: the OTP list with search / sort / add, the lock and password
+// challenge screens the ETS Index held inline, and the entries to the editor, settings and
+// card swiper pages. Every reactive value is a state field and every interaction is an on
+// clause or a handler the component binds (M022/M084/M148).
+
+use core::*;
+use util::util_pick_str;
+use std::*;
+use arkui::*;
+use theme::*;
+use consts::*;
+use model::OtpItem;
+use otp::{otp_issuer_name, otp_migration_uris};
+use settings::Settings;
+use vault::{
+    AppState, vault_empty_state, vault_load, vault_save, vault_sorted_items, vault_filter_items,
+    vault_has_duplicate_issuer, vault_item_index, vault_toggle_favorite, vault_request_code,
+    vault_remove_item, vault_add_uri, vault_set_setting, vault_set_setting_bool,
+};
+use transfer::transfer_export_aigis;
+use labels::*;
+use auth::{AtlAuthResult, auth_empty_result, auth_validate, auth_atl1_available,
+    auth_atl3_available, auth_acquire, auth_validate_password, auth_generate_master_key_v2};
+use components::AppLock::AppLock;
+use components::PasswordChallenge::PasswordChallenge;
+use components::EmptyPage::EmptyPage;
+use components::OtpRow::OtpRow;
+use components::dialogs::{TextInputDialog, PasswordInputDialog};
+use pages::ItemEditPage::{ItemEditPage};
+use pages::SettingsPage::{SettingsPage};
+use pages::CardSwiperPage::{CardSwiperPage};
+
+
+#[page]
+pub struct Index {
+    state app: AppState = vault_empty_state(),
+    state selected: Str = "",
+    state filter_text: Str = "",
+    state add_sheet_shown: Bool = false,
+    state sort_shown: Bool = false,
+    state uri_dialog_shown: Bool = false,
+    state uri_text: Str = "",
+    state password_dialog_shown: Bool = false,
+    state password_dialog_title: Str = "",
+    state password_dialog_usage: Str = "",
+    state password_dialog_optional: Bool = false,
+    state password_dialog_option: Str = "",
+    state password_dialog_import: Bool = false,
+    state tick: Int = 0,
+    state ticker: Ticker = Ticker { token: 0 },
+    state scan_busy: Bool = false,
+    state code_error: Str = "",
+
+    on appear() {
+        self.reload();
+    }
+
+    on page_show() {
+        self.reload();
+        cancel(self.ticker);
+        self.ticker = every(self, 250, || { self.on_tick(); });
+    }
+
+    on page_hide() {
+        cancel(self.ticker);
+        self.ticker = Ticker { token: 0 };
+        self.selected = "";
+    }
+
+    on back_press() -> Bool {
+        if self.add_sheet_shown {
+            self.add_sheet_shown = false;
+            return true;
+        }
+        if self.uri_dialog_shown {
+            self.uri_dialog_shown = false;
+            return true;
+        }
+        return false;
+    }
+
+    fn view(self) -> View {
+        Stack(padding: 0, width: pct(100), height: pct(100), background: tone_face()) {
+            Column(gap: 0, padding: 0, width: pct(100), height: pct(100)) {
+                if self.prompt_shown() {
+                    Row(gap: 8, padding: 12, width: pct(100), background: tone_warn_surface()) {
+                        Text(font_size: 14, font_color: tone_primary()) { i18n!("app.string.prompt_backup_hint") };
+                        Button(on_click: || { self.export_backup(); }, padding: 6, background: tone_transparent()) {
+                            Text(font_size: 14, font_color: tone_accent()) { i18n!("app.string.prompt_backup_action") };
+                        };
+                    };
+                };
+                if self.locked() {
+                    AppLock(auth_level: self.auth_level(), priority: self.app.settings.auth_type_priority,
+                        on_unlocked: |result: AtlAuthResult| { self.on_unlocked(result); }) {
+                    };
+                } else if self.should_show_password_challenge() {
+                    PasswordChallenge(on_answered: || { self.on_password_answered(); }) {
+                    };
+                } else {
+                    Row(gap: 10, padding: 12, width: pct(100), background: tone_background(), justify_content: Align::SpaceBetween) {
+                        Row(gap: 10) {
+                            Button(on_click: || { self.open_settings(); }, padding: 0, width: vp(40), height: vp(40), border_radius: 20, background: tone_transparent()) {
+                                Text(font_size: 24) { "☰" };
+                            };
+                            Text(font_size: 26, font_weight: FontWeight::Bold, font_color: tone_primary()) {
+                                i18n!("app.string.app_title")
+                            };
+                        };
+                        Button(on_click: || { self.open_cards(""); }, padding: 0, width: vp(36), height: vp(36), border_radius: 18, background: tone_transparent()) {
+                            Text(font_size: 24) { "▦" };
+                        };
+                    };
+                    if self.app.items.length() == 0 {
+                        EmptyPage() { };
+                    } else {
+                        Column(gap: 0, padding: 0, width: pct(100), height: pct(100)) {
+                            Row(gap: 6, padding: 8, width: pct(100)) {
+                                TextInput(value: || self.filter_text, placeholder: i18n!("app.string.search_hint"),
+                                    on_change: |text: Str| { self.filter_text = text; },
+                                    width: pct(80), background: tone_surface()) { };
+                                Button(on_click: || { self.sort_shown = true; }, padding: 8, background: tone_surface()) {
+                                    Text(font_size: 18) { "☰" };
+                                };
+                            };
+                            List(gap: 0, padding: 0, width: pct(100), height: pct(100)) {
+                                for i in items_from(|| self.visible_count()) {
+                                    ListItem() {
+                                        OtpRow(item: self.visible_item(i), selected: self.selected, tick: self.tick,
+                                            show_account_name: self.app.settings.show_account_name,
+                                            show_issuer_icons: self.app.settings.show_issuer_icons,
+                                            group: self.app.settings.digit_group,
+                                            preview_next: self.app.settings.preview_next_token,
+                                            duplicate_issuer: self.is_dup_issuer(i),
+                                            on_tap: |item: OtpItem| { self.on_item_tap(item); },
+                                            on_long_press: |item: OtpItem| { self.on_item_long_press(item); }) {
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            if !self.locked() && !self.should_show_password_challenge() {
+                Stack(padding: 12, width: pct(100), height: pct(100), align_content: Align::BottomEnd) {
+                    Button(on_click: || { self.on_add_pressed(); }, padding: 0, width: vp(60), height: vp(60), background: tone_ribbon(), border_radius: 30) {
+                        Text(font_size: 24, font_color: tone_on_accent()) {
+                            self.add_glyph()
+                        };
+                    };
+                };
+            };
+            if self.add_sheet_shown {
+                Column(gap: 8, padding: 12, width: pct(100), background: tone_surface()) {
+                    Text(font_size: 16, font_weight: FontWeight::Medium) { i18n!("app.string.add_sheet_title") };
+                    Pressable(on_tap: || { self.scan_for_uri(); }, on_long_press: || { }, enabled: || true, padding: 0) {
+                        Row(gap: 12, padding: 12, width: pct(100)) {
+                            Text(font_size: 20) { "⌕" };
+                            Text(font_size: 16) { i18n!("app.string.add_sheet_item_qr_scan") };
+                        };
+                    };
+                    Pressable(on_tap: || { self.uri_dialog_shown = true; }, on_long_press: || { }, enabled: || true, padding: 0) {
+                        Row(gap: 12, padding: 12, width: pct(100)) {
+                            Text(font_size: 20) { "▦" };
+                            Text(font_size: 16) { i18n!("app.string.add_sheet_item_uri_parse") };
+                        };
+                    };
+                    Pressable(on_tap: || { self.open_edit("otpauth://totp/?"); }, on_long_press: || { }, enabled: || true, padding: 0) {
+                        Row(gap: 12, padding: 12, width: pct(100)) {
+                            Text(font_size: 20) { "✎" };
+                            Text(font_size: 16) { i18n!("app.string.add_sheet_item_manual_input") };
+                        };
+                    };
+                };
+            };
+            if self.uri_dialog_shown {
+                TextInputDialog(title: i18n!("app.string.input_parse_uri_title"),
+                    placeholder: i18n!("app.string.input_parse_uri_placeholder"),
+                    text: mut self.uri_text,
+                    cancel: || { self.uri_dialog_shown = false; },
+                    confirm: |text: Str| { self.on_uri_text_entered(text); }) { };
+            };
+            if self.sort_shown {
+                Column(gap: 8, padding: 16, width: pct(88), background: tone_surface(), border_radius: 12) {
+                    let sort_labels = const_sort_order_labels();
+                    for i in items_from(|| const_sort_orders().length()) {
+                        Button(on_click: || { self.on_sort_pick(i); self.sort_shown = false; }, padding: 8, width: pct(100), background: tone_surface()) {
+                            Text(font_size: 16) { sort_labels[i] };
+                        };
+                    };
+                    Button(on_click: || { self.sort_shown = false; }, padding: 8, width: pct(100), background: tone_surface()) {
+                        Text(font_size: 16) { i18n!("app.string.button_text_cancel") };
+                    };
+                };
+            };
+        };
+    }
+
+    fn on_uri_text_entered(self, text: Str) {
+        self.uri_text = text;
+        self.uri_dialog_shown = false;
+        self.receive_uri_list(text);
+    }
+
+    fn on_add_pressed(self) {
+        if self.app.settings.enable_manual_input {
+            self.add_sheet_shown = true;
+        } else {
+            self.scan_for_uri();
+        }
+    }
+
+    fn scan_for_uri(self) {
+        self.scan_busy = true;
+        self.run_scan();
+    }
+
+    // ScanKit: startScanForResult returns a Promise (sdk_gen -> Task, awaited by the
+    // launcher seam); the URI it answers is routed like a pasted otpauth:// line.
+    fn run_scan(self) {
+        scan_start(|uri: Str| { self.on_scan_result(uri); });
+    }
+
+    fn on_scan_result(self, uri: Str) {
+        self.scan_busy = false;
+        if str_starts_with(&uri, "otpauth://") {
+            self.receive_uri_list(uri);
+        } else if str_starts_with(&uri, "otpauth-migration://") {
+            match otp_migration_uris(&uri) {
+                Ok(uris) => { self.import_uris(uris); },
+                Err(_) => { Toast(i18n!("app.string.error_input_uri_parse")); },
+            }
+        } else {
+            Toast(i18n!("app.string.error_input_uri_parse"));
+        }
+    }
+
+    fn receive_uri_list(self, text: Str) {
+        let lines = str_split(&text, "\n");
+        let valid: List<Str> = [];
+        let mut i = 0;
+        while i < lines.length() {
+            let line = str_trim(&lines[i]);
+            if str_starts_with(&line, "otpauth://") {
+                valid.push(line);
+            }
+            i += 1;
+        }
+        if valid.length() == 0 {
+            return;
+        }
+        if valid.length() == 1 {
+            self.uri_dialog_shown = false;
+            if self.app.settings.disable_add_confirm {
+                self.add_uri(valid[0]);
+            } else {
+                self.open_edit(valid[0]);
+            }
+        } else {
+            self.import_uris(valid);
+        }
+    }
+
+    async fn import_uris(self, uris: List<Str>) {
+        let mut i = 0;
+        while i < uris.length() {
+            await self.add_uri(uris[i]);
+            i += 1;
+        }
+        self.uri_dialog_shown = false;
+    }
+
+    async fn add_uri(self, uri: Str) {
+        let mut st = self.app;
+        match await vault_add_uri(&mut st, &uri, "") {
+            Ok(_) => { self.app = st; self.persist(); },
+            Err(e) => { Toast("E_ADD: " + e); },
+        }
+    }
+
+    // ── list interactions ──────────────────────────────────────────────────────────────
+
+    fn visible_count(self) -> Int {
+        return self.visible_items().length();
+    }
+
+    fn visible_items(self) -> List<OtpItem> {
+        let sorted = vault_sorted_items(&self.app);
+        return vault_filter_items(&sorted, &self.filter_text);
+    }
+
+    fn visible_item(self, index: Int) -> OtpItem {
+        return self.visible_items()[index];
+    }
+
+    fn is_dup_issuer(self, i: Int) -> Bool {
+        let item = self.visible_item(i);
+        return vault_has_duplicate_issuer(&self.app, &item);
+    }
+
+    fn on_item_tap(self, item: OtpItem) {
+        if self.selected == item.key_alias {
+            self.copy_code(item);
+        } else {
+            self.selected = item.key_alias;
+            self.refresh_code(item.key_alias);
+        }
+    }
+
+    fn on_item_long_press(self, item: OtpItem) {
+        self.open_cards(item.key_alias);
+    }
+
+    fn copy_code(self, item: OtpItem) {
+        clipboard_set_text(&item.code.code);
+        Toast(i18n!("app.string.code_copied_prompt"));
+    }
+
+    async fn refresh_code(self, key_alias: Str) {
+        let now = now_ms();
+        let mut st = self.app;
+        match await vault_request_code(&mut st, &key_alias, st.settings.preview_next_token, now) {
+            Ok(_) => { self.app = st; self.tick = self.tick + 1; self.code_error = ""; },
+            Err(e) => {
+                if self.code_error != e {
+                    self.code_error = e;
+                    Toast("E_CODE: " + self.code_error);
+                }
+            },
+        }
+    }
+
+    fn on_tick(self) {
+        if route_depth() != 1 {
+            return;
+        }
+        if self.add_sheet_shown || self.sort_shown {
+            return;
+        }
+        if self.uri_dialog_shown || self.password_dialog_shown {
+            return;
+        }
+        if self.scan_busy {
+            return;
+        }
+        self.tick = self.tick + 1;
+        if self.selected != "" {
+            self.refresh_code(self.selected);
+        }
+    }
+
+    // ── page transitions ───────────────────────────────────────────────────────────────
+
+    fn open_edit(self, payload: Str) {
+        push_route_page("pages/ItemEditPage", payload, ItemEditPage {});
+    }
+
+    fn open_settings(self) {
+        push_route_page("pages/SettingsPage", "", SettingsPage {});
+    }
+
+    fn open_cards(self, key_alias: Str) {
+        push_route_page("pages/CardSwiperPage", key_alias, CardSwiperPage {});
+    }
+
+    // ── settings side ──────────────────────────────────────────────────────────────────
+
+    fn on_sort_pick(self, index: Int) {
+        let orders = const_sort_orders();
+        if index >= 0 && index < orders.length() {
+            let mut st = self.app;
+            vault_set_setting(&mut st, "ItemSortOrder", orders[index]);
+            self.app = st;
+            self.persist();
+        }
+    }
+
+    fn persist(self) {
+        match vault_save(&self.app) {
+            Ok(_) => { },
+            Err(e) => { Toast("E_SAVE: " + e); },
+        }
+    }
+
+    // ── lock / password challenge ──────────────────────────────────────────────────────
+
+    fn locked(self) -> Bool {
+        return self.app.settings.enable_biometric_unlock && !auth_validate(&self.app.atl, now_ms());
+    }
+
+    fn auth_level(self) -> Str {
+        if self.app.settings.enable_biometric_auth { return "ATL3"; }
+        return "ATL1";
+    }
+
+    fn on_unlocked(self, result: AtlAuthResult) {
+        self.app.atl = result;
+    }
+
+    fn should_show_password_challenge(self) -> Bool {
+        if !self.app.master_key_available {
+            return false;
+        }
+        let delta = int_div(now_ms(), 1000) - self.app.password_challenge_time;
+        let period = self.app.settings.password_reminder_period;
+        if period == "never" { return false; }
+        if period == "weekly" { return delta > 7 * const_one_day_sec(); }
+        if period == "biweekly" { return delta > 14 * const_one_day_sec(); }
+        if period == "monthly" { return delta > 30 * const_one_day_sec(); }
+        if period == "quarterly" { return delta > 90 * const_one_day_sec(); }
+        return false;
+    }
+
+    fn on_password_answered(self) {
+        self.app.password_challenge_time = int_div(now_ms(), 1000);
+        self.persist();
+    }
+
+    fn prompt_shown(self) -> Bool {
+        return self.app.settings.enable_backup_reminder && self.app.backup_prompt && self.app.master_key_available;
+    }
+
+    fn reload(self) {
+        match vault_load() {
+            Ok(state) => { self.app = state; },
+            Err(e) => { },
+        }
+        self.app.atl1_available = auth_atl1_available();
+        self.app.atl3_available = auth_atl3_available();
+    }
+
+    fn export_backup(self) {
+        pick_save_document(const_importer_filename("aigis"), [".json"], |uri: Str| { self.run_export(uri); });
+    }
+
+    async fn run_export(self, uri: Str) {
+        match await transfer_export_aigis(&self.app, &uri) {
+            Ok(_) => { self.on_exported(); },
+            Err(e) => { Toast(e); },
+        }
+    }
+
+    fn on_exported(self) {
+        self.app.backup_prompt = false;
+        self.persist();
+    }
+
+    fn add_glyph(self) -> Str {
+        return util_pick_str(self.app.settings.enable_manual_input, "+", "⌕");
+    }
+}

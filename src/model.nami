@@ -1,0 +1,610 @@
+// model.nami — Aigis's persisted data model and its JSON shape (rewrite of common/schema.ets).
+//
+// The JSON field names stay the ones the ETS app wrote (keyAlias, icon_mime, code,
+// schema, favorite, last_used_timestamp, ...), so an aigis backup made by either side
+// round-trips through the other. The OTP schema is otp::OtpSchema; the JSON name of its
+// discriminant is "type" (a NAMI keyword), the NAMI field is `kind`.
+
+use core::*;
+use std::*;
+use json::{
+    JsonMember, JsonValue, json_array, json_as_array, json_as_bool, json_as_int,
+    json_as_object, json_as_str, json_bool, json_int, json_member, json_object, json_string,
+};
+use otp::{OtpSchema, otp_schema_default};
+
+// The placeholder a not-yet-computed code carries (the ETS FAKE_OTP_CODE).
+pub fn model_fake_code() -> Str {
+    return "******";
+}
+
+pub struct CodeResponse {
+    pub timestamp: Int,
+    pub code: Str,
+    pub next: Str,
+}
+
+pub fn model_code_new() -> CodeResponse {
+    return CodeResponse { timestamp: 0, code: "******", next: "" };
+}
+
+// One OTP item as the UI and the preferences hold it. key_alias is the item identity
+// (the ETS `keyAlias`); uuid is the legacy aegis field and is "" when the item did not
+// come from an aegis backup.
+pub struct OtpItem {
+    pub uuid: Str,
+    pub key_alias: Str,
+    pub icon: Str,
+    pub icon_mime: Str,
+    pub code: CodeResponse,
+    pub schema: OtpSchema,
+    pub favorite: Bool,
+    pub last_used_timestamp: Int,
+}
+
+pub fn model_item_new(key_alias: Str, schema: OtpSchema) -> OtpItem {
+    return OtpItem {
+        uuid: "",
+        key_alias: key_alias,
+        icon: "",
+        icon_mime: "",
+        code: model_code_new(),
+        schema: schema,
+        favorite: false,
+        last_used_timestamp: 0,
+    };
+}
+
+// The secret is stored base32 for OTP (or text for a steam base64 secret); when the
+// master key is set it is AES-GCM sealed and `encrypted` is true with the material.
+pub struct SecretRecord {
+    pub key_alias: Str,
+    pub secret: Str,
+    pub encrypted: Bool,
+    pub aad: Str,
+    pub nonce: Str,
+}
+
+pub fn model_secret_new(key_alias: Str) -> SecretRecord {
+    return SecretRecord { key_alias: key_alias, secret: "", encrypted: false, aad: "", nonce: "" };
+}
+
+pub struct Pbkdf2Material {
+    pub salt: Str,
+    pub iteration: Int,
+}
+
+pub fn model_pbkdf2_material() -> Pbkdf2Material {
+    return Pbkdf2Material { salt: "", iteration: 0 };
+}
+
+// MasterKeyInfo (schema.ets): type is always PBKDF2; version is v1 (has params) or v2.
+// params is the empty material for v2.
+pub struct MasterKey {
+    pub version: Str,
+    pub key_alias: Str,
+    pub secret: Pbkdf2Material,
+    pub params: Pbkdf2Material,
+}
+
+pub fn model_master_key() -> MasterKey {
+    return MasterKey {
+        version: "",
+        key_alias: "",
+        secret: model_pbkdf2_material(),
+        params: model_pbkdf2_material(),
+    };
+}
+
+pub fn model_master_key_available(key: &MasterKey) -> Bool {
+    return key.key_alias != "";
+}
+
+pub struct IconPackStore {
+    pub uuid: Str,
+    pub version: Str,
+    pub name: Str,
+    pub icons: Int,
+    pub uri: Str,
+    pub is_default: Bool,
+}
+
+pub struct IssuerIconFormat {
+    pub filename: Str,
+    pub category: Str,
+    pub issuer: List<Str>,
+}
+
+pub struct IconPack {
+    pub uuid: Str,
+    pub version: Str,
+    pub name: Str,
+    pub icons: List<IssuerIconFormat>,
+}
+
+// ── JSON field readers ──────────────────────────────────────────────────────────────────────
+
+pub fn model_str_or(value: JsonValue, fallback: Str) -> Str {
+    return match json_as_str(value) { Some(v) => v, None => fallback };
+}
+
+pub fn model_bool_or(value: JsonValue, fallback: Bool) -> Bool {
+    return match json_as_bool(value) { Some(v) => v, None => fallback };
+}
+
+pub fn model_int_or(value: JsonValue, fallback: Int) -> Int {
+    return match json_as_int(value) { Some(v) => v, None => fallback };
+}
+
+// ── OTP schema ──────────────────────────────────────────────────────────────────────────────
+
+pub fn otp_schema_to_json(schema: &OtpSchema) -> JsonValue {
+    let members: List<JsonMember> = [];
+    members.push(json_member("type", json_string(schema.kind)));
+    members.push(json_member("name", json_string(schema.name)));
+    members.push(json_member("issuer", json_string(schema.issuer)));
+    members.push(json_member("algorithm", json_string(schema.algorithm)));
+    members.push(json_member("digits", json_int(schema.digits)));
+    members.push(json_member("counter", json_int(schema.counter)));
+    members.push(json_member("period", json_int(schema.period)));
+    members.push(json_member("note", json_string(schema.note)));
+    if schema.secret != "" {
+        members.push(json_member("secret", json_string(schema.secret)));
+    }
+    return json_object(members);
+}
+
+pub fn otp_schema_from_json(value: JsonValue) -> Result<OtpSchema, Str> {
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: otp schema is not an object"); },
+    };
+    let mut schema = otp_schema_default();
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        let key = member.key;
+        let v = member.value;
+        if key == "type" {
+            let old = schema.kind;
+            schema.kind = model_str_or(v, old);
+        } else if key == "name" {
+            let old = schema.name;
+            schema.name = model_str_or(v, old);
+        } else if key == "issuer" {
+            let old = schema.issuer;
+            schema.issuer = model_str_or(v, old);
+        } else if key == "algorithm" {
+            let old = schema.algorithm;
+            schema.algorithm = model_str_or(v, old);
+        } else if key == "digits" {
+            schema.digits = model_int_or(v, schema.digits);
+        } else if key == "counter" {
+            schema.counter = model_int_or(v, schema.counter);
+        } else if key == "period" {
+            schema.period = model_int_or(v, schema.period);
+        } else if key == "note" {
+            let old = schema.note;
+            schema.note = model_str_or(v, old);
+        } else if key == "secret" {
+            let old = schema.secret;
+            schema.secret = model_str_or(v, old);
+        }
+        i += 1;
+    }
+    return Ok(schema);
+}
+
+// ── CodeResponse / OtpItem ─────────────────────────────────────────────────────────────────
+
+pub fn code_response_to_json(code: &CodeResponse) -> JsonValue {
+    let members: List<JsonMember> = [];
+    members.push(json_member("timestamp", json_int(code.timestamp)));
+    members.push(json_member("code", json_string(code.code)));
+    if code.next != "" {
+        members.push(json_member("next", json_string(code.next)));
+    }
+    return json_object(members);
+}
+
+pub fn code_response_from_json(value: JsonValue) -> Result<CodeResponse, Str> {
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: code is not an object"); },
+    };
+    let mut code = model_code_new();
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        if member.key == "timestamp" {
+            code.timestamp = model_int_or(member.value, code.timestamp);
+        } else if member.key == "code" {
+            let old = code.code;
+            code.code = model_str_or(member.value, old);
+        } else if member.key == "next" {
+            let old = code.next;
+            code.next = model_str_or(member.value, old);
+        }
+        i += 1;
+    }
+    return Ok(code);
+}
+
+pub fn otp_item_to_json(item: &OtpItem) -> JsonValue {
+    let members: List<JsonMember> = [];
+    if item.uuid != "" {
+        members.push(json_member("uuid", json_string(item.uuid)));
+    }
+    members.push(json_member("keyAlias", json_string(item.key_alias)));
+    members.push(json_member("icon", json_string(item.icon)));
+    if item.icon_mime != "" {
+        members.push(json_member("icon_mime", json_string(item.icon_mime)));
+    }
+    members.push(json_member("code", code_response_to_json(&item.code)));
+    members.push(json_member("schema", otp_schema_to_json(&item.schema)));
+    members.push(json_member("favorite", json_bool(item.favorite)));
+    if item.last_used_timestamp != 0 {
+        members.push(json_member("last_used_timestamp", json_int(item.last_used_timestamp)));
+    }
+    return json_object(members);
+}
+
+pub fn otp_item_from_json(value: JsonValue) -> Result<OtpItem, Str> {
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: item is not an object"); },
+    };
+    let mut item = model_item_new("", otp_schema_default());
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        let key = member.key;
+        let v = member.value;
+        if key == "keyAlias" {
+            let old = item.key_alias;
+            item.key_alias = model_str_or(v, old);
+        } else if key == "uuid" {
+            let old = item.uuid;
+            item.uuid = model_str_or(v, old);
+        } else if key == "icon" {
+            let old = item.icon;
+            item.icon = model_str_or(v, old);
+        } else if key == "icon_mime" {
+            let old = item.icon_mime;
+            item.icon_mime = model_str_or(v, old);
+        } else if key == "code" {
+            match code_response_from_json(v) {
+                Ok(c) => { item.code = c; },
+                Err(_) => { },
+            }
+        } else if key == "schema" {
+            match otp_schema_from_json(v) {
+                Ok(s) => { item.schema = s; },
+                Err(_) => { },
+            }
+        } else if key == "favorite" {
+            item.favorite = model_bool_or(v, item.favorite);
+        } else if key == "last_used_timestamp" {
+            item.last_used_timestamp = model_int_or(v, item.last_used_timestamp);
+        }
+        i += 1;
+    }
+    return Ok(item);
+}
+
+pub fn otp_items_to_json(items: &List<OtpItem>) -> JsonValue {
+    let values: List<JsonValue> = [];
+    let mut i = 0;
+    while i < items.length() {
+        values.push(otp_item_to_json(&items[i]));
+        i += 1;
+    }
+    return json_array(values);
+}
+
+pub fn otp_items_from_json(value: JsonValue) -> Result<List<OtpItem>, Str> {
+    let values = match json_as_array(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: items is not an array"); },
+    };
+    let items: List<OtpItem> = [];
+    let mut i = 0;
+    while i < values.length() {
+        match otp_item_from_json(values[i]) {
+            Ok(item) => { items.push(item); },
+            Err(e) => { return Err(e); },
+        }
+        i += 1;
+    }
+    return Ok(items);
+}
+
+// ── SecretRecord ───────────────────────────────────────────────────────────────────────────
+
+pub fn secret_to_json(secret: &SecretRecord) -> JsonValue {
+    let members: List<JsonMember> = [];
+    members.push(json_member("keyAlias", json_string(secret.key_alias)));
+    members.push(json_member("secret", json_string(secret.secret)));
+    if secret.encrypted {
+        let material: List<JsonMember> = [];
+        material.push(json_member("aad", json_string(secret.aad)));
+        material.push(json_member("nonce", json_string(secret.nonce)));
+        members.push(json_member("encrypted", json_object(material)));
+    }
+    return json_object(members);
+}
+
+pub fn secret_from_json(value: JsonValue) -> Result<SecretRecord, Str> {
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: secret is not an object"); },
+    };
+    let mut secret = model_secret_new("");
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        if member.key == "keyAlias" {
+            let old = secret.key_alias;
+            secret.key_alias = model_str_or(member.value, old);
+        } else if member.key == "secret" {
+            let old = secret.secret;
+            secret.secret = model_str_or(member.value, old);
+        } else if member.key == "encrypted" {
+            match json_as_object(member.value) {
+                Some(parts) => {
+                    secret.encrypted = true;
+                    let mut j = 0;
+                    while j < parts.length() {
+                        let part = parts[j];
+                        if part.key == "aad" {
+                            let old = secret.aad;
+                            secret.aad = model_str_or(part.value, old);
+                        } else if part.key == "nonce" {
+                            let old = secret.nonce;
+                            secret.nonce = model_str_or(part.value, old);
+                        }
+                        j += 1;
+                    }
+                },
+                None => { },
+            }
+        }
+        i += 1;
+    }
+    return Ok(secret);
+}
+
+pub fn secrets_to_json(secrets: &List<SecretRecord>) -> JsonValue {
+    let values: List<JsonValue> = [];
+    let mut i = 0;
+    while i < secrets.length() {
+        values.push(secret_to_json(&secrets[i]));
+        i += 1;
+    }
+    return json_array(values);
+}
+
+pub fn secrets_from_json(value: JsonValue) -> Result<List<SecretRecord>, Str> {
+    let values = match json_as_array(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: secrets is not an array"); },
+    };
+    let secrets: List<SecretRecord> = [];
+    let mut i = 0;
+    while i < values.length() {
+        match secret_from_json(values[i]) {
+            Ok(secret) => { secrets.push(secret); },
+            Err(e) => { return Err(e); },
+        }
+        i += 1;
+    }
+    return Ok(secrets);
+}
+
+// ── MasterKeyInfo ──────────────────────────────────────────────────────────────────────────
+
+fn model_material_to_json(material: &Pbkdf2Material) -> JsonValue {
+    let members: List<JsonMember> = [];
+    members.push(json_member("salt", json_string(material.salt)));
+    members.push(json_member("iteration", json_int(material.iteration)));
+    return json_object(members);
+}
+
+fn model_material_from_json(value: JsonValue) -> Pbkdf2Material {
+    let material = model_pbkdf2_material();
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return material; },
+    };
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        if member.key == "salt" {
+            let old = material.salt;
+            material.salt = model_str_or(member.value, old);
+        } else if member.key == "iteration" {
+            material.iteration = model_int_or(member.value, material.iteration);
+        }
+        i += 1;
+    }
+    return material;
+}
+
+pub fn master_key_to_json(key: &MasterKey) -> JsonValue {
+    let members: List<JsonMember> = [];
+    members.push(json_member("type", json_string("PBKDF2")));
+    members.push(json_member("version", json_string(key.version)));
+    members.push(json_member("keyAlias", json_string(key.key_alias)));
+    members.push(json_member("secret", model_material_to_json(&key.secret)));
+    if key.version == "v1" {
+        members.push(json_member("params", model_material_to_json(&key.params)));
+    }
+    return json_object(members);
+}
+
+pub fn master_key_from_json(value: JsonValue) -> Result<MasterKey, Str> {
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: master key is not an object"); },
+    };
+    let mut key = model_master_key();
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        if member.key == "version" {
+            let old = key.version;
+            key.version = model_str_or(member.value, old);
+        } else if member.key == "keyAlias" {
+            let old = key.key_alias;
+            key.key_alias = model_str_or(member.value, old);
+        } else if member.key == "secret" {
+            key.secret = model_material_from_json(member.value);
+        } else if member.key == "params" {
+            key.params = model_material_from_json(member.value);
+        }
+        i += 1;
+    }
+    return Ok(key);
+}
+
+// ── Icon pack store / schema ───────────────────────────────────────────────────────────────
+
+pub fn icon_pack_store_to_json(pack: &IconPackStore) -> JsonValue {
+    let members: List<JsonMember> = [];
+    members.push(json_member("uuid", json_string(pack.uuid)));
+    members.push(json_member("version", json_string(pack.version)));
+    members.push(json_member("name", json_string(pack.name)));
+    members.push(json_member("icons", json_int(pack.icons)));
+    members.push(json_member("uri", json_string(pack.uri)));
+    members.push(json_member("isDefault", json_bool(pack.is_default)));
+    return json_object(members);
+}
+
+pub fn icon_pack_store_from_json(value: JsonValue) -> Result<IconPackStore, Str> {
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: icon pack store is not an object"); },
+    };
+    let mut pack = IconPackStore {
+        uuid: "", version: "", name: "", icons: 0, uri: "", is_default: false,
+    };
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        if member.key == "uuid" {
+            let old = pack.uuid;
+            pack.uuid = model_str_or(member.value, old);
+        } else if member.key == "version" {
+            let old = pack.version;
+            pack.version = model_str_or(member.value, old);
+        } else if member.key == "name" {
+            let old = pack.name;
+            pack.name = model_str_or(member.value, old);
+        } else if member.key == "icons" {
+            pack.icons = model_int_or(member.value, pack.icons);
+        } else if member.key == "uri" {
+            let old = pack.uri;
+            pack.uri = model_str_or(member.value, old);
+        } else if member.key == "isDefault" {
+            pack.is_default = model_bool_or(member.value, pack.is_default);
+        }
+        i += 1;
+    }
+    return Ok(pack);
+}
+
+pub fn icon_packs_to_json(packs: &List<IconPackStore>) -> JsonValue {
+    let values: List<JsonValue> = [];
+    let mut i = 0;
+    while i < packs.length() {
+        values.push(icon_pack_store_to_json(&packs[i]));
+        i += 1;
+    }
+    return json_array(values);
+}
+
+pub fn icon_packs_from_json(value: JsonValue) -> Result<List<IconPackStore>, Str> {
+    let values = match json_as_array(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: icon packs is not an array"); },
+    };
+    let packs: List<IconPackStore> = [];
+    let mut i = 0;
+    while i < values.length() {
+        match icon_pack_store_from_json(values[i]) {
+            Ok(pack) => { packs.push(pack); },
+            Err(e) => { return Err(e); },
+        }
+        i += 1;
+    }
+    return Ok(packs);
+}
+
+// pack.json (the icon archive's manifest): {uuid, version, name, icons: [{filename,
+// category?, issuer: [..]}]}.
+pub fn icon_pack_from_json(value: JsonValue) -> Result<IconPack, Str> {
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_MODEL: icon pack is not an object"); },
+    };
+    let mut pack = IconPack { uuid: "", version: "", name: "", icons: [] };
+    let mut i = 0;
+    while i < members.length() {
+        let member = members[i];
+        if member.key == "uuid" {
+            let old = pack.uuid;
+            pack.uuid = model_str_or(member.value, old);
+        } else if member.key == "version" {
+            let old = pack.version;
+            pack.version = model_str_or(member.value, old);
+        } else if member.key == "name" {
+            let old = pack.name;
+            pack.name = model_str_or(member.value, old);
+        } else if member.key == "icons" {
+            match json_as_array(member.value) {
+                Some(entries) => {
+                    let mut j = 0;
+                    while j < entries.length() {
+                        match json_as_object(entries[j]) {
+                            Some(fields) => {
+                                let mut icon = IssuerIconFormat {
+                                    filename: "", category: "", issuer: [],
+                                };
+                                let mut k = 0;
+                                while k < fields.length() {
+                                    let field = fields[k];
+                                    if field.key == "filename" {
+                                        let old = icon.filename;
+                                        icon.filename = model_str_or(field.value, old);
+                                    } else if field.key == "category" {
+                                        let old = icon.category;
+                                        icon.category = model_str_or(field.value, old);
+                                    } else if field.key == "issuer" {
+                                        match json_as_array(field.value) {
+                                            Some(names) => {
+                                                let mut m = 0;
+                                                while m < names.length() {
+                                                    let old = "";
+                                                    icon.issuer.push(model_str_or(names[m], old));
+                                                    m += 1;
+                                                }
+                                            },
+                                            None => { },
+                                        }
+                                    }
+                                    k += 1;
+                                }
+                                pack.icons.push(icon);
+                            },
+                            None => { },
+                        }
+                        j += 1;
+                    }
+                },
+                None => { },
+            }
+        }
+        i += 1;
+    }
+    return Ok(pack);
+}

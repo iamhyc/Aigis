@@ -1,0 +1,296 @@
+// transfer.nami — the aigis/aegis backup plane and the icon-pack operations the settings
+// page calls (rewrite of importers/aigis.ets, importers/aegis.ets and the icon-pack part
+// of common/icons.ets + pages/SettingsPage.ets).
+//
+// The aigis export format is the ETS one: { keyParams: {aad, nonce}, masterKey, settings
+// (base64 of the settings JSON text), items (AES-GCM ciphertext text), secrets (same) }.
+// The encryption uses the current master-key alias through HUKS (auth.nami), so the file
+// can be imported only with the password that derives that key.
+
+use core::*;
+use std::*;
+use json::{
+    JsonValue, json_as_object, json_as_str, json_member, json_object, json_parse, json_string,
+    json_stringify, json_object_get, json_null,
+};
+use model::{
+    MasterKey, OtpItem, SecretRecord, master_key_from_json, master_key_to_json, model_master_key,
+    otp_item_to_json, otp_item_from_json, otp_items_to_json, otp_items_from_json,
+    secret_to_json, secret_from_json, secrets_to_json, secrets_from_json,
+};
+use settings::{settings_from_json, settings_to_json};
+use vault::{
+    AppState, vault_import_items, vault_item_index, vault_secret_index,
+};
+use auth::{
+    auth_decrypt_with_alias, auth_delete_key, auth_encrypt_with_alias,
+    auth_generate_master_key_v2,
+};
+use crypto::{
+    AesGcmMaterial, crypto_bytes_to_text, crypto_random_aad32, crypto_random_nonce12,
+    crypto_text_to_bytes,
+};
+use import_export::{ie_base64_decode, ie_base64_encode, ie_read_text, ie_write_text};
+use consts::*;
+
+// ── aigis export ───────────────────────────────────────────────────────────────────────────
+
+pub async fn transfer_export_aigis(state: &AppState, uri: &Str) -> Result<Bool, Str> {
+    let text = match await transfer_aigis_export_text(state) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    match ie_write_text(uri, &text) {
+        Ok(_) => { return Ok(true); },
+        Err(e) => { return Err(e); },
+    }
+}
+
+pub async fn transfer_aigis_export_text(state: &AppState) -> Result<Str, Str> {
+    let material = AesGcmMaterial {
+        aad: crypto_random_aad32(),
+        nonce: crypto_random_nonce12(),
+    };
+    let items_text = json_stringify(otp_items_to_json(&state.items));
+    let secrets_text = json_stringify(secrets_to_json(&state.secrets));
+    let items_text_bytes = crypto_text_to_bytes(&items_text);
+    let secrets_text_bytes = crypto_text_to_bytes(&secrets_text);
+    let items_sealed = match await auth_encrypt_with_alias(&state.master_key.key_alias, &material,
+            &items_text_bytes, "") {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let secrets_sealed = match await auth_encrypt_with_alias(&state.master_key.key_alias, &material,
+            &secrets_text_bytes, "") {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let settings_text = json_stringify(settings_to_json(&state.settings));
+    let settings_bytes = crypto_text_to_bytes(&settings_text);
+    let settings_b64 = match ie_base64_encode(&settings_bytes) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let aad_text = crypto_bytes_to_text(&material.aad);
+    let nonce_text = crypto_bytes_to_text(&material.nonce);
+    let key_params = json_object([
+        json_member("aad", json_string(&aad_text)),
+        json_member("nonce", json_string(&nonce_text)),
+    ]);
+    let items_sealed_text = crypto_bytes_to_text(&items_sealed);
+    let secrets_sealed_text = crypto_bytes_to_text(&secrets_sealed);
+    let exported = json_object([
+        json_member("keyParams", key_params),
+        json_member("masterKey", master_key_to_json(&state.master_key)),
+        json_member("settings", json_string(&settings_b64)),
+        json_member("items", json_string(&items_sealed_text)),
+        json_member("secrets", json_string(&secrets_sealed_text)),
+    ]);
+    return Ok(json_stringify(exported));
+}
+
+// ── aigis import ───────────────────────────────────────────────────────────────────────────
+
+pub async fn transfer_import_file(state: &mut AppState, kind: &Str, uri: &Str, password: &Str,
+        import_password: Bool) -> Result<Int, Str> {
+    if kind == "aegis" {
+        return await transfer_import_aegis(state, uri, password);
+    }
+    return await transfer_import_aigis(state, uri, password, import_password);
+}
+
+pub async fn transfer_import_aigis(state: &mut AppState, uri: &Str, password: &Str,
+        import_password: Bool) -> Result<Int, Str> {
+    let text = match ie_read_text(uri) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let value = match json_parse(&text) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    let members = match json_as_object(value) {
+        Some(v) => v,
+        None => { return Err("E_TRANSFER: backup is not an object"); },
+    };
+    let key_params_value = match json_object_get(value, "keyParams") {
+        Some(v) => v,
+        None => { return Err("E_TRANSFER: backup has no keyParams"); },
+    };
+    let master_key_value = match json_object_get(value, "masterKey") {
+        Some(v) => v,
+        None => { return Err("E_TRANSFER: backup has no masterKey"); },
+    };
+    let master_key = match master_key_from_json(master_key_value) {
+        Ok(v) => v,
+        Err(e) => { return Err(e); },
+    };
+    // Explicit match, not Option::unwrap_or: the Option method dispatch is refused in
+    // the device async path (ldobjbyname "unwrap_or" + callthis1withname). A missing
+    // member is still json_null(), so json_as_str takes the same error path below.
+    let items_member = match json_object_get(value, "items") {
+        Some(v) => v,
+        None => json_null(),
+    };
+    let items_text = match json_as_str(items_member) {
+        Some(v) => v,
+        None => { return Err("E_TRANSFER: backup has no items"); },
+    };
+    let secrets_member = match json_object_get(value, "secrets") {
+        Some(v) => v,
+        None => json_null(),
+    };
+    let secrets_text = match json_as_str(secrets_member) {
+        Some(v) => v,
+        None => { return Err("E_TRANSFER: backup has no secrets"); },
+    };
+    let tmp_alias = "tmp-key";
+    match await auth_generate_master_key_v2(tmp_alias, password, "DECRYPT", "", Some(master_key.secret)) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); },
+    };
+    let aad_member = match json_object_get(key_params_value, "aad") {
+        Some(v) => v,
+        None => json_null(),
+    };
+    let aad = match json_as_str(aad_member) {
+        Some(v) => v,
+        None => { return Err("E_TRANSFER: keyParams aad missing"); },
+    };
+    let nonce_member = match json_object_get(key_params_value, "nonce") {
+        Some(v) => v,
+        None => json_null(),
+    };
+    let nonce = match json_as_str(nonce_member) {
+        Some(v) => v,
+        None => { return Err("E_TRANSFER: keyParams nonce missing"); },
+    };
+    let material = AesGcmMaterial { aad: crypto_text_to_bytes(&aad), nonce: crypto_text_to_bytes(&nonce) };
+    let items_text_bytes = crypto_text_to_bytes(&items_text);
+    let secrets_text_bytes = crypto_text_to_bytes(&secrets_text);
+    let empty_token = Bytes::from_list([]);
+    let items_plain = match await auth_decrypt_with_alias(tmp_alias, &material,
+            &items_text_bytes, "", &empty_token) {
+        Ok(v) => v,
+        Err(_) => { await auth_delete_key(tmp_alias, "DECRYPT"); return Err("E_TRANSFER: decryption failure."); },
+    };
+    let secrets_plain = match await auth_decrypt_with_alias(tmp_alias, &material,
+            &secrets_text_bytes, "", &empty_token) {
+        Ok(v) => v,
+        Err(_) => { await auth_delete_key(tmp_alias, "DECRYPT"); return Err("E_TRANSFER: decryption failure."); },
+    };
+    let items_plain_text = crypto_bytes_to_text(&items_plain);
+    let items_value = match json_parse(&items_plain_text) {
+        Ok(v) => v,
+        Err(e) => { await auth_delete_key(tmp_alias, "DECRYPT"); return Err(e); },
+    };
+    let secrets_plain_text = crypto_bytes_to_text(&secrets_plain);
+    let secrets_value = match json_parse(&secrets_plain_text) {
+        Ok(v) => v,
+        Err(e) => { await auth_delete_key(tmp_alias, "DECRYPT"); return Err(e); },
+    };
+    let items = match otp_items_from_json(items_value) {
+        Ok(v) => v,
+        Err(e) => { await auth_delete_key(tmp_alias, "DECRYPT"); return Err(e); },
+    };
+    let mut secrets = match secrets_from_json(secrets_value) {
+        Ok(v) => v,
+        Err(e) => { await auth_delete_key(tmp_alias, "DECRYPT"); return Err(e); },
+    };
+    // The backup's at-rest ciphertexts were sealed under the backup master key; tmp-key
+    // holds the same derived key, so open each record before that key is removed.
+    let mut i = 0;
+    while i < secrets.length() {
+        if secrets[i].encrypted {
+            if secrets[i].secret != "" {
+                let material = AesGcmMaterial {
+                    aad: crypto_text_to_bytes(&secrets[i].aad),
+                    nonce: crypto_text_to_bytes(&secrets[i].nonce),
+                };
+                let cipher = crypto_text_to_bytes(&secrets[i].secret);
+                let plain = match await auth_decrypt_with_alias(tmp_alias, &material, &cipher,
+                        "", &empty_token) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        await auth_delete_key(tmp_alias, "DECRYPT");
+                        return Err("E_TRANSFER: decryption failure.");
+                    },
+                };
+                secrets[i].secret = crypto_bytes_to_text(&plain);
+            }
+            secrets[i].encrypted = false;
+            secrets[i].aad = "";
+            secrets[i].nonce = "";
+        }
+        i += 1;
+    }
+    await auth_delete_key(tmp_alias, "DECRYPT");
+    // When asked to adopt the import password as the master key, import the pair first so
+    // the imported plaintext secrets are sealed under it; undo on a failed import.
+    let adopt = import_password && state.master_key.key_alias == "";
+    if adopt {
+        let enc = match await auth_generate_master_key_v2("master-key", password, "ENCRYPT", "", Some(master_key.secret)) {
+            Ok(v) => v,
+            Err(e) => { return Err(e); },
+        };
+        let dec = match await auth_generate_master_key_v2("dec-master-key", password, "DECRYPT", "", Some(enc.secret)) {
+            Ok(v) => v,
+            Err(e) => {
+                await auth_delete_key("master-key", "ENCRYPT");
+                return Err(e);
+            },
+        };
+        state.master_key = enc;
+        state.dec_master_key = dec;
+        state.master_key_available = true;
+        state.dec_key_required = false;
+    }
+    let added = match await vault_import_items(state, &items, &secrets) {
+        Ok(v) => v,
+        Err(e) => {
+            if adopt {
+                await auth_delete_key("dec-master-key", "DECRYPT");
+                await auth_delete_key("master-key", "ENCRYPT");
+                state.master_key = model_master_key();
+                state.dec_master_key = model_master_key();
+                state.master_key_available = false;
+                state.dec_key_required = false;
+            }
+            return Err(e);
+        },
+    };
+    return Ok(added);
+}
+
+// The aegis importer needs the aegis format decoder. It is not implemented in this
+// rewrite yet: the aegis export is a password-sealed JSON database whose header is
+// itself a PBKDF2-derived AES-GCM envelope (importers/aegis.ets 303 lines). Reporting the
+// refusal instead of guessing keeps a bad file from silently importing nothing.
+pub async fn transfer_import_aegis(state: &mut AppState, uri: &Str, password: &Str) -> Result<Int, Str> {
+    return Err("E_TRANSFER: aegis import is not implemented in this rewrite yet");
+}
+
+// ── icon packs ─────────────────────────────────────────────────────────────────────────────
+
+pub fn transfer_apply_icon_pack(state: &mut AppState, uuid: &Str, _silent: Bool) {
+    let mut i = 0;
+    while i < state.icon_packs.length() {
+        state.icon_packs[i].is_default = state.icon_packs[i].uuid == uuid;
+        i += 1;
+    }
+}
+
+pub fn transfer_remove_icon_pack(state: &mut AppState, uuid: &Str) {
+    let mut i = 0;
+    while i < state.icon_packs.length() {
+        if state.icon_packs[i].uuid == uuid {
+            state.icon_packs.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+pub async fn transfer_import_icon_pack(state: &mut AppState, uri: &Str) -> Result<Bool, Str> {
+    return Err("E_TRANSFER: icon-pack zip import is not implemented in this rewrite yet");
+}

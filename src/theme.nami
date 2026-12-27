@@ -1,0 +1,71 @@
+// theme.nami — the visual tokens Aigis's views use: the colour tones and the per-view-mode
+// item metrics the ETS Index held as OTPItemUIOptions.
+//
+// Colours are the prelude Color (a Resource or an ARGB int); sizes are vp.
+
+use core::*;
+use std::*;
+use arkui::{Color, color_rgba};
+
+pub struct ItemSpec {
+    pub item_height: Int,
+    pub icon_size: Int,
+    pub icon_font_size: Int,
+    pub title_font_size: Int,
+    pub code_digits_font_size: Int,
+    pub next_code_font_size: Int,
+    pub hidden_digits_font_size: Int,
+    pub progress_bar_height: Int,
+}
+
+pub fn theme_item_spec(view_mode: &Str) -> ItemSpec {
+    if view_mode == "normal" {
+        return ItemSpec {
+            item_height: 96, icon_size: 56, icon_font_size: 32, title_font_size: 17,
+            code_digits_font_size: 28, next_code_font_size: 16,
+            hidden_digits_font_size: 18, progress_bar_height: 3,
+        };
+    }
+    if view_mode == "large" {
+        return ItemSpec {
+            item_height: 128, icon_size: 64, icon_font_size: 36, title_font_size: 20,
+            code_digits_font_size: 30, next_code_font_size: 16,
+            hidden_digits_font_size: 18, progress_bar_height: 4,
+        };
+    }
+    return ItemSpec {
+        item_height: 64, icon_size: 48, icon_font_size: 28, title_font_size: 14,
+        code_digits_font_size: 26, next_code_font_size: 16,
+        hidden_digits_font_size: 18, progress_bar_height: 2,
+    };
+}
+
+pub fn tone_primary() -> Color { return color_rgba(0xFF181818); }
+pub fn tone_secondary() -> Color { return color_rgba(0xFF8A8A8A); }
+pub fn tone_tertiary() -> Color { return color_rgba(0xFFBDBDBD); }
+pub fn tone_face() -> Color { return color_rgba(0xFFFFEDE1); }
+pub fn tone_face_back() -> Color { return color_rgba(0xFF030200); }
+pub fn tone_background() -> Color { return color_rgba(0xFFDEBE51); }
+pub fn tone_ribbon() -> Color { return color_rgba(0xFFE93038); }
+pub fn tone_surface() -> Color { return color_rgba(0xFFF5F5F5); }
+pub fn tone_warn() -> Color { return color_rgba(0xFFE84026); }
+pub fn tone_warn_surface() -> Color { return color_rgba(0xFFFFE9E5); }
+pub fn tone_accent() -> Color { return color_rgba(0xFF0A59F7); }
+pub fn tone_on_accent() -> Color { return color_rgba(0xFFFFFFFF); }
+pub fn tone_transparent() -> Color { return color_rgba(0x00000000); }
+pub fn tone_divider() -> Color { return color_rgba(0xFFE5E5E5); }
+
+// The ETS stringToColorHex: a stable pseudo-random colour for an issuer's initial.
+pub fn theme_issuer_color(issuer: &Str) -> Int {
+    let mut hash = 0;
+    let mut i = 0;
+    while i < issuer.length() {
+        let unit = str_code_unit_at(issuer, i);
+        hash = unit + ((hash << 5) - hash);
+        i += 1;
+    }
+    let r = (hash >> 0) & 255;
+    let g = (hash >> 8) & 255;
+    let b = (hash >> 16) & 255;
+    return 0xFF000000 | (r << 16) | (g << 8) | b;
+}

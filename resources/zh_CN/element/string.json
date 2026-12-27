@@ -1,0 +1,281 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Aigis 主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Aigis 主界面"
+    },
+    {
+      "name": "empty_prompt_title",
+      "value": "未找到条目"
+    },
+    {
+      "name": "empty_prompt_desc",
+      "value": "没有可显示的令牌。点击右下角的图标，开始添加条目。"
+    },
+    {
+      "name": "search_hint",
+      "value": "搜索"
+    },
+    {
+      "name": "code_copied_prompt",
+      "value": "令牌已复制"
+    },
+
+    {
+      "name": "prompt_backup_hint",
+      "value": "更改未备份"
+    },
+    {
+      "name": "prompt_backup_action",
+      "value": "立即备份"
+    },
+
+    {
+      "name": "item_sort_custom",
+      "value": "自定义排序"
+    },
+    {
+      "name": "item_sort_issuer_name_ascending",
+      "value": "服务商名称升序"
+    },
+    {
+      "name": "item_sort_issuer_name_descending",
+      "value": "服务商名称降序"
+    },
+    {
+      "name": "item_sort_account_name_ascending",
+      "value": "账户名称升序"
+    },
+    {
+      "name": "item_sort_account_name_descending",
+      "value": "账户名称降序"
+    },
+
+    {
+      "name": "add_sheet_title",
+      "value": "添加新条目"
+    },
+    {
+      "name": "add_sheet_item_qr_scan",
+      "value": "扫描二维码"
+    },
+    {
+      "name": "add_sheet_item_uri_parse",
+      "value": "解析 URI"
+    },
+    {
+      "name": "add_sheet_item_manual_input",
+      "value": "手动输入"
+    },
+    {
+      "name": "input_parse_uri_title",
+      "value": "解析 URI"
+    },
+    {
+      "name": "input_parse_uri_placeholder",
+      "value": "请输入 \"otpauth://\" 链接（每行一个）"
+    },
+    {
+      "name": "error_input_uri_parse",
+      "value": "不支持的内容"
+    },
+
+    {
+      "name": "delete_title",
+      "value": "⚠ 删除条目"
+    },
+    {
+      "name": "delete_hint",
+      "value": "您确定要删除此条目吗？\n此操作不会为下列服务禁用 2FA ：\n\n%s\n\n为防止失去访问权限，请确保您已禁用 2FA 或者您有其他方式为此服务生成令牌"
+    },
+    {
+      "name": "button_text_cancel",
+      "value": "取消"
+    },
+    {
+      "name": "button_text_ok",
+      "value": "确定"
+    },
+    {
+      "name": "button_text_confirm",
+      "value": "确认"
+    },
+    {
+      "name": "button_text_save",
+      "value": "保存"
+    },
+    {
+      "name": "button_text_delete",
+      "value": "删除"
+    },
+
+    {
+      "name": "overwrite_title",
+      "value": "⚠ 覆盖条目"
+    },
+    {
+      "name": "overwrite_hint",
+      "value": "已存在同名条目 \"%s\"。您要覆盖它吗？"
+    },
+    {
+      "name": "overwrite_fail_hint",
+      "value": "已存在同名条目 \"%s\"。请使用其他名称。"
+    },
+
+    {
+      "name": "ItemEditPage_title",
+      "value": "编辑条目"
+    },
+    {
+      "name": "edit_label_issuer",
+      "value": "服务商"
+    },
+    {
+      "name": "edit_label_name",
+      "value": "名称"
+    },
+    {
+      "name": "edit_label_group",
+      "value": "分组"
+    },
+    {
+      "name": "edit_label_note",
+      "value": "备注"
+    },
+    {
+      "name": "edit_label_share",
+      "value": "分享链接"
+    },
+    {
+      "name": "edit_share_title",
+      "value": "分享条目"
+    },
+    {
+      "name": "edit_share_stepper",
+      "value": "%s 枚二维码"
+    },
+    {
+      "name": "edit_share_stepper_prev",
+      "value": "上一个"
+    },
+    {
+      "name": "edit_share_stepper_next",
+      "value": "下一个"
+    },
+    {
+      "name": "edit_label_secret",
+      "value": "密钥"
+    },
+    {
+      "name": "edit_label_type",
+      "value": "类型"
+    },
+    {
+      "name": "edit_label_icon",
+      "value": "图标"
+    },
+    {
+      "name": "edit_icon_embedded",
+      "value": "内置图标"
+    },
+    {
+      "name": "edit_icon_default",
+      "value": "默认图标"
+    },
+    {
+      "name": "edit_icon_file_too_large",
+      "value": "所添加的图像应小于5KB"
+    },
+    {
+      "name": "edit_icon_file_not_supported",
+      "value": "不支持的图片格式"
+    },
+    {
+      "name": "edit_advanced_title",
+      "value": "高级设置"
+    },
+    {
+      "name": "edit_label_hash_function",
+      "value": "哈希函数"
+    },
+    {
+      "name": "edit_label_period",
+      "value": "时间间隔（秒）"
+    },
+    {
+      "name": "edit_label_counter",
+      "value": "计数器"
+    },
+    {
+      "name": "edit_label_digits",
+      "value": "位数"
+    },
+    {
+      "name": "edit_label_usage_count",
+      "value": "使用计数"
+    },
+    {
+      "name": "error_required_missing",
+      "value": "必填字段"
+    },
+    {
+      "name": "error_required_missing_check",
+      "value": "请检查必填字段"
+    },
+
+    {
+      "name": "auth_widget_atl1_title",
+      "value": "请输入锁屏密码"
+    },
+    {
+      "name": "lock_page_title",
+      "value": "需要进行身份验证"
+    },
+    {
+      "name": "lock_page_hint",
+      "value": "轻点屏幕进行身份验证。"
+    },
+
+    {
+      "name": "password_challenge_page_title",
+      "value": "验证主密钥"
+    },
+    {
+      "name": "password_challenge_page_hint",
+      "value": "我们会定期要求您输入主密钥，以免您忘记而无法访问加密数据。"
+    },
+    {
+      "name": "password_challenge_page_bypass_title",
+      "value": "%s跳过验证"
+    },
+    {
+      "name": "password_challenge_page_bypass_hint",
+      "value": "本次主密钥验证已跳过，我们将在 明天 继续提示您验证主密钥，以免您忘记它而无法访问加密数据。\n成功验证主密钥一次后，提醒周期将会重置。"
+    },
+
+    {
+      "name": "password_usage_title",
+      "value": "用途：%s"
+    },
+    {
+      "name": "password_usage_decrypt_import",
+      "value": "解密备份文件"
+    },
+    {
+      "name": "password_usage_encrypt_export",
+      "value": "加密备份文件"
+    },
+    {
+      "name": "password_usage_generate_dec_key",
+      "value": "生成解密密钥"
+    },
+    {
+      "name": "password_usage_generate_dec_key_atl3",
+      "value": "生成解密密钥（ATL3）"
+    }
+  ]
+}

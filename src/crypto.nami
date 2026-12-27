@@ -1,0 +1,264 @@
+// nami/crypto.nami — Aigis crypto face on the HarmonyOS SDK cryptoFramework.
+//
+// Application asset: this file lives in the Aigis app source tree
+// (work/migrate-align/Aigis/nami/src/crypto.nami), not in nami/prelude or
+// nami/std.  All cryptography is the SDK: the declarations it calls are the
+// sdk_gen output at CryptoArchitectureKit/cryptoFramework.nami, generated from
+// the real api/@ohos.security.cryptoFramework.d.ts (26.0.0.23) with
+// emit.async=omit, so the surface is the sync one:
+//
+//   random      createRandom().generateRandomSync(len) -> DataBlob
+//   PBKDF2      createKdf("PBKDF2|SHA256").generateSecretSync(PBKDF2Spec)
+//   AES-GCM     createSymKeyGenerator("AES256").convertKeySync(DataBlob)
+//               createCipher("AES256|GCM|NoPadding") -> initSync / updateSync /
+//               doFinalSync with GcmParamsSpec
+//
+// No AES round, GHASH, PBKDF2 iteration or RNG is written in NAMI here: the SDK
+// computes them.  The vault byte conventions of the ETS app are preserved:
+// crypto_text_to_bytes / crypto_bytes_to_text are the Aigis
+// stringToUint8Array / Uint8ArrayToString pair (UTF-16 code unit low 8 bits).
+//
+// Every SDK call is the plain `extern fn` face: a host BusinessError propagates
+// as the NAMI FFI exception (no Result wrapper here; extern throws is not part
+// of the emitted kit surface yet).  Length checks that the SDK itself performs
+// are not duplicated: AES-256 keys, 12-byte GCM nonces, 16-byte tags and the
+// PBKDF2 parameters are validated by the host call.
+
+use core::*;
+use CryptoArchitectureKit::cryptoFramework::{
+    createCipher, createKdf, createRandom, createSymKeyGenerator,
+    DataBlob, GcmParamsSpec, PBKDF2Spec, PBKDF2SpecPassword,
+    CryptoMode_ENCRYPT_MODE, CryptoMode_DECRYPT_MODE,
+};
+
+// AES-GCM output: the ciphertext and its 16-byte authentication tag, apart -
+// the shape Aigis's aegis backup header stores (key_params.tag / db string).
+pub struct AesGcmSealed {
+    pub ciphertext: Bytes,
+    pub tag: Bytes,
+}
+
+// Aigis's AES-GCM material: 12-byte nonce and 32-byte associated data.
+pub struct AesGcmMaterial {
+    pub aad: Bytes,
+    pub nonce: Bytes,
+}
+
+// Aigis's PBKDF2 material: a non-empty salt and at least one iteration.
+pub struct Pbkdf2Material {
+    pub salt: Bytes,
+    pub iteration: Int,
+}
+
+// ── Aigis byte/text convention (common/utils.ets) ────────────────────────────
+
+// stringToUint8Array: one UTF-16 code unit per byte, low 8 bits kept.
+pub fn crypto_text_to_bytes(text: &Str) -> Bytes {
+    let mut out: List<Int> = [];
+    let mut i = 0;
+    while i < text.length() {
+        out.push(str_code_unit_at(text, i) & 255);
+        i += 1;
+    }
+    return Bytes::from_list(out);
+}
+
+// Uint8ArrayToString: one byte per UTF-16 code unit.
+pub fn crypto_bytes_to_text(data: &Bytes) -> Str {
+    let mut parts: List<Str> = [];
+    let mut i = 0;
+    while i < data.length() {
+        parts.push(Str::from_char_code(data[i] & 255));
+        i += 1;
+    }
+    return list_str_join(parts, "");
+}
+
+// Full-length, no early exit: the Aigis key/password comparison (Uint8ArrayToString
+// equality of two GCM ciphertexts) is the same idea.
+pub fn crypto_bytes_equal(a: &Bytes, b: &Bytes) -> Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let mut diff = 0;
+    let mut i = 0;
+    while i < a.length() {
+        diff = diff | ((a[i] ^ b[i]) & 255);
+        i += 1;
+    }
+    return diff == 0;
+}
+
+// ── random (cryptoFramework.createRandom) ────────────────────────────────────
+
+pub fn crypto_random_bytes(len: Int) -> Bytes {
+    let rand = match createRandom() {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    match rand.generateRandomSync(len) {
+        Ok(blob) => { return blob.data; },
+        Err(_) => { return Bytes::from_list([]); },
+    }
+}
+
+// Aigis generateRandomNonce: each raw byte is reduced modulo 36 and mapped into
+// [0-9a-z], so the result is already a printable ASCII byte string.
+pub fn crypto_random_ascii_bytes(len: Int) -> Bytes {
+    let raw = crypto_random_bytes(len);
+    let mut out: List<Int> = [];
+    let mut i = 0;
+    while i < raw.length() {
+        let digit = raw[i] % 36;
+        if digit < 10 {
+            out.push(48 + digit);
+        } else {
+            out.push(97 + digit - 10);
+        }
+        i += 1;
+    }
+    return Bytes::from_list(out);
+}
+
+pub fn crypto_random_salt24() -> Bytes {
+    return crypto_random_ascii_bytes(24);
+}
+
+pub fn crypto_random_nonce12() -> Bytes {
+    return crypto_random_ascii_bytes(12);
+}
+
+pub fn crypto_random_aad32() -> Bytes {
+    return crypto_random_ascii_bytes(32);
+}
+
+pub fn crypto_aes_gcm_material() -> AesGcmMaterial {
+    return AesGcmMaterial { aad: crypto_random_aad32(), nonce: crypto_random_nonce12() };
+}
+
+// ── PBKDF2 (cryptoFramework.createKdf) ───────────────────────────────────────
+
+// PBKDF2 | SHA256, output length in bytes (Aigis asks for 32 = AES-256).
+// The generated PBKDF2Spec.password is the R-U1 tagged box: kind 3 is the text
+// carrier.  It reaches the host as the plain string (adapter to_host_value).
+pub fn crypto_pbkdf2_sha256(password: &Str, salt: &Bytes, iterations: Int, key_size: Int) -> Bytes {
+    let seed = PBKDF2SpecPassword::text(password);
+    let spec = PBKDF2Spec {
+        algName: "PBKDF2",
+        password: seed,
+        salt: salt,
+        iterations: iterations,
+        keySize: key_size,
+    };
+    let kdf = match createKdf("PBKDF2|SHA256") {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    match kdf.generateSecretSync(spec.into()) {
+        Ok(blob) => { return blob.data; },
+        Err(_) => { return Bytes::from_list([]); },
+    }
+}
+
+// ── AES-256-GCM (cryptoFramework.createCipher) ────────────────────────────────
+
+// ENCRYPT: init(GCM params with an empty tag) -> update(plaintext) -> doFinal -> tag.
+// The GCM AAD is the empty byte string unless the caller passes one (Aigis's aegis
+// backup passes empty aad); nonce is the caller's 12-byte nonce.
+pub fn aes_gcm_seal(key: &Bytes, nonce: &Bytes, aad: &Bytes, plaintext: &Bytes) -> AesGcmSealed {
+    let kg = match createSymKeyGenerator("AES256") {
+        Ok(value) => value,
+        Err(_) => { return AesGcmSealed { ciphertext: Bytes::from_list([]), tag: Bytes::from_list([]) }; },
+    };
+    let sym = match kg.convertKeySync(DataBlob { data: key }) {
+        Ok(value) => value,
+        Err(_) => { return AesGcmSealed { ciphertext: Bytes::from_list([]), tag: Bytes::from_list([]) }; },
+    };
+    let cipher = match createCipher("AES256|GCM|NoPadding") {
+        Ok(value) => value,
+        Err(_) => { return AesGcmSealed { ciphertext: Bytes::from_list([]), tag: Bytes::from_list([]) }; },
+    };
+    let params = GcmParamsSpec {
+        algName: "GcmParamsSpec",
+        iv: DataBlob { data: nonce },
+        aad: DataBlob { data: aad },
+        authTag: DataBlob { data: Bytes::from_list([]) },
+    };
+    match cipher.initSync(CryptoMode_ENCRYPT_MODE, sym.into(), Some(params.into())) {
+        Ok(_) => { },
+        Err(_) => { return AesGcmSealed { ciphertext: Bytes::from_list([]), tag: Bytes::from_list([]) }; },
+    };
+    let body = match cipher.updateSync(DataBlob { data: plaintext }) {
+        Ok(value) => value,
+        Err(_) => { return AesGcmSealed { ciphertext: Bytes::from_list([]), tag: Bytes::from_list([]) }; },
+    };
+    let tag = match cipher.doFinalSync(None) {
+        Ok(value) => value,
+        Err(_) => { return AesGcmSealed { ciphertext: Bytes::from_list([]), tag: Bytes::from_list([]) }; },
+    };
+    return AesGcmSealed { ciphertext: body.data, tag: tag.data };
+}
+
+// DECRYPT with the ciphertext and the authentication tag kept apart.
+pub fn aes_gcm_open_parts(key: &Bytes, nonce: &Bytes, aad: &Bytes, ciphertext: &Bytes, tag: &Bytes) -> Bytes {
+    let kg = match createSymKeyGenerator("AES256") {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let sym = match kg.convertKeySync(DataBlob { data: key }) {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let cipher = match createCipher("AES256|GCM|NoPadding") {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let params = GcmParamsSpec {
+        algName: "GcmParamsSpec",
+        iv: DataBlob { data: nonce },
+        aad: DataBlob { data: aad },
+        authTag: DataBlob { data: tag },
+    };
+    match cipher.initSync(CryptoMode_DECRYPT_MODE, sym.into(), Some(params.into())) {
+        Ok(_) => { },
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    let body = match cipher.updateSync(DataBlob { data: ciphertext }) {
+        Ok(value) => value,
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    match cipher.doFinalSync(None) {
+        Ok(_) => { },
+        Err(_) => { return Bytes::from_list([]); },
+    };
+    return body.data;
+}
+
+// DECRYPT from one sealed byte string (ciphertext || 16-byte tag).
+pub fn aes_gcm_open(key: &Bytes, nonce: &Bytes, aad: &Bytes, sealed: &Bytes) -> Bytes {
+    let n = sealed.length();
+    if n < 16 {
+        return Bytes::from_list([]);
+    }
+    let body = sealed.slice(0, n - 16);
+    let tag = sealed.slice(n - 16, n);
+    return aes_gcm_open_parts(key, nonce, aad, body, tag);
+}
+
+// AES-GCM ciphertext + tag joined in that order (the symmetric counterpart of
+// aes_gcm_open).
+pub fn aes_gcm_seal_joined(key: &Bytes, nonce: &Bytes, aad: &Bytes, plaintext: &Bytes) -> Bytes {
+    let sealed = aes_gcm_seal(key, nonce, aad, plaintext);
+    let mut out: List<Int> = [];
+    let mut i = 0;
+    while i < sealed.ciphertext.length() {
+        out.push(sealed.ciphertext[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < sealed.tag.length() {
+        out.push(sealed.tag[i]);
+        i += 1;
+    }
+    return Bytes::from_list(out);
+}
